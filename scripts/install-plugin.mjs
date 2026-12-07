@@ -203,6 +203,27 @@ function verifyStagedStdioHandshake(stagingDir, serverCfg) {
   });
 }
 
+function renameDirWithRetry(src, dest) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' ? error.code : undefined;
+      if (code === 'EXDEV') {
+        copyTreeNoSymlinks(src, dest, src);
+        fs.rmSync(src, { recursive: true, force: true });
+        return;
+      }
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 9) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 export async function installPlugin(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot);
   const srcDir = path.resolve(options.srcDir ?? path.join(repoRoot, 'dist-plugin'));
@@ -217,14 +238,15 @@ export async function installPlugin(options = {}) {
   const parentDir = path.dirname(targetDir);
   fs.mkdirSync(parentDir, { recursive: true });
   const suffix = randomUUID();
-  const stagingDir = path.join(parentDir, `.${path.basename(targetDir)}.staging-${suffix}`);
-  const backupDir = path.join(parentDir, `.${path.basename(targetDir)}.backup-${suffix}`);
+  // Stage in os.tmpdir() so live plugin watchers (like Antigravity LS) never lock or discover half-staged dirs
+  const stagingDir = path.join(os.tmpdir(), `.${path.basename(targetDir)}.staging-${suffix}`);
+  const backupDir = path.join(os.tmpdir(), `.${path.basename(targetDir)}.backup-${suffix}`);
 
   let movedOldToBackup = false;
   let movedStagingToTarget = false;
 
   try {
-    // 2. Stage copy on same filesystem, rejecting symlinks/junctions
+    // 2. Stage copy outside watched plugins root, rejecting symlinks/junctions
     copyTreeNoSymlinks(srcDir, stagingDir, srcDir);
 
     // 3. Validate plugin.json and mcp_config.json strictly inside staging
@@ -245,12 +267,12 @@ export async function installPlugin(options = {}) {
     }
     await verifyStagedStdioHandshake(stagingDir, serverCfg);
 
-    // 5. Transactional directory swap with rollback on failure
+    // 5. Transactional directory swap with Windows watcher-lock retry & rollback on failure
     if (fs.existsSync(targetDir)) {
-      fs.renameSync(targetDir, backupDir);
+      renameDirWithRetry(targetDir, backupDir);
       movedOldToBackup = true;
     }
-    fs.renameSync(stagingDir, targetDir);
+    renameDirWithRetry(stagingDir, targetDir);
     movedStagingToTarget = true;
 
     if (movedOldToBackup) {
@@ -260,7 +282,7 @@ export async function installPlugin(options = {}) {
   } catch (error) {
     if (movedOldToBackup && !movedStagingToTarget && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
       try {
-        fs.renameSync(backupDir, targetDir);
+        renameDirWithRetry(backupDir, targetDir);
       } catch {
         // Best-effort rollback
       }
