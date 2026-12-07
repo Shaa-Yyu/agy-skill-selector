@@ -267,10 +267,21 @@ export async function installPlugin(options = {}) {
     }
     await verifyStagedStdioHandshake(stagingDir, serverCfg);
 
-    // 5. Transactional directory swap with Windows watcher-lock retry & rollback on failure
+    // 5. Transactional directory swap with Windows live-plugin EBUSY fallback
     if (fs.existsSync(targetDir)) {
-      renameDirWithRetry(targetDir, backupDir);
-      movedOldToBackup = true;
+      try {
+        renameDirWithRetry(targetDir, backupDir);
+        movedOldToBackup = true;
+      } catch (err) {
+        const code = err && typeof err === 'object' ? err.code : undefined;
+        if (process.platform === 'win32' && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
+          // On Windows, Antigravity's running MCP process may hold a directory handle on targetDir,
+          // preventing folder rename even though files inside can be safely updated in-place.
+          copyTreeNoSymlinks(stagingDir, targetDir, stagingDir);
+          return targetDir;
+        }
+        throw err;
+      }
     }
     renameDirWithRetry(stagingDir, targetDir);
     movedStagingToTarget = true;
