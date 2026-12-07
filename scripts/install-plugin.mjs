@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { copyTreeNoSymlinks } from './build-plugin.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,28 +39,168 @@ function validateBundleSource(srcDir) {
   }
 }
 
-function verifyStagedServer(stagingDir, nodeBin) {
-  const stagedEntry = path.join(stagingDir, 'server', 'server', 'index.js');
-  const entryUrl = pathToFileURL(stagedEntry).href;
-  const probeScript = `
-    import(${JSON.stringify(entryUrl)}).then(mod => {
-      if (typeof mod.createMcpServer !== 'function' || typeof mod.getServerBanner !== 'function') {
-        throw new Error('Staged server missing expected exports');
+function validatePluginManifest(stagingDir) {
+  const manifestPath = path.join(stagingDir, 'plugin.json');
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (error) {
+    throw new Error(`Invalid plugin.json: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!manifest || typeof manifest.name !== 'string' || !manifest.name.trim()) {
+    throw new Error('Invalid plugin.json: missing non-empty "name" field');
+  }
+  if (typeof manifest.description !== 'string' || !manifest.description.trim()) {
+    throw new Error('Invalid plugin.json: missing non-empty "description" field');
+  }
+}
+
+function expandConfigArgs(args, pluginRoot, pluginData) {
+  return args.map(arg => arg
+    .replaceAll('${PLUGIN_ROOT}', pluginRoot)
+    .replaceAll('${PLUGIN_DATA}', pluginData));
+}
+
+/**
+ * PKG-02: Perform a real JSON-RPC stdio MCP handshake (`initialize` + `tools/list` + `resources/read`)
+ * by launching the staged plugin using the ACTUAL command & expanded args from its patched mcp_config.json.
+ */
+function verifyStagedStdioHandshake(stagingDir, serverCfg) {
+  return new Promise((resolve, reject) => {
+    const smokeDataDir = path.join(os.tmpdir(), `skill-selector-smoke-${randomUUID()}`);
+    fs.mkdirSync(smokeDataDir, { recursive: true });
+
+    const expandedArgs = expandConfigArgs(serverCfg.args, stagingDir, smokeDataDir);
+    const child = spawn(serverCfg.command, expandedArgs, {
+      cwd: smokeDataDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...(serverCfg.env ?? {}) },
+    });
+
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+    let settled = false;
+    let finishing = false;
+    const responses = new Map();
+
+    const finishWithProcessExit = (cb) => {
+      if (finishing) return;
+      finishing = true;
+      clearTimeout(timer);
+      const finalize = () => {
+        try {
+          fs.rmSync(smokeDataDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
+        cb();
+      };
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finalize();
+        return;
       }
-      const banner = mod.getServerBanner();
-      if (!banner.includes('ui://skill-selector/app.html')) {
-        throw new Error('Unexpected staged server banner: ' + banner);
+      child.once('close', finalize);
+      try {
+        child.stdin.end();
+      } catch {
+        // Ignore
+      }
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      finishWithProcessExit(() => reject(err instanceof Error ? err : new Error(String(err))));
+    };
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      finishWithProcessExit(() => resolve());
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`Timed out waiting for staged MCP stdio handshake. stderr=${stderrBuffer}`));
+    }, 15_000);
+
+    const sendRpc = (obj) => {
+      child.stdin.write(JSON.stringify(obj) + '\n');
+    };
+
+    child.stderr.on('data', chunk => {
+      stderrBuffer += chunk.toString();
+    });
+
+    child.on('error', err => fail(err));
+    child.on('exit', code => {
+      if (!settled) {
+        fail(new Error(`Staged MCP server exited prematurely (code=${code}): ${stderrBuffer}`));
       }
     });
-  `;
-  execFileSync(nodeBin, ['--input-type=module', '-e', probeScript], {
-    cwd: stagingDir,
-    stdio: 'pipe',
-    timeout: 15_000,
+
+    child.stdout.on('data', chunk => {
+      stdoutBuffer += chunk.toString();
+      let newlineIdx = stdoutBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = stdoutBuffer.slice(0, newlineIdx).trim();
+        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+        newlineIdx = stdoutBuffer.indexOf('\n');
+        if (!line) continue;
+
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id !== undefined) {
+          responses.set(msg.id, msg);
+          if (msg.id === 1) {
+            if (msg.error) {
+              fail(new Error(`Staged initialize failed: ${JSON.stringify(msg.error)}`));
+              return;
+            }
+            sendRpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+            sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+            sendRpc({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'ui://skill-selector/app.html' } });
+          } else if (responses.has(2) && responses.has(3)) {
+            const toolsResp = responses.get(2);
+            const resResp = responses.get(3);
+            if (toolsResp.error || resResp.error) {
+              fail(new Error(`Staged handshake error: ${JSON.stringify(toolsResp.error ?? resResp.error)}`));
+              return;
+            }
+            const toolNames = (toolsResp.result?.tools ?? []).map(t => t.name);
+            const html = resResp.result?.contents?.[0]?.text ?? '';
+            if (!toolNames.includes('open_skill_picker') || !html.includes('Skill Picker')) {
+              fail(new Error(`Staged server failed smoke assertions (tools=${toolNames.join(',')})`));
+              return;
+            }
+            succeed();
+          }
+        }
+      }
+    });
+
+    sendRpc({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: { experimental: { 'io.modelcontextprotocol/ui': {} } },
+        clientInfo: { name: 'install-preflight', version: '1.0.0' },
+      },
+    });
   });
 }
 
-export function installPlugin(options = {}) {
+export async function installPlugin(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot);
   const srcDir = path.resolve(options.srcDir ?? path.join(repoRoot, 'dist-plugin'));
   const targetDir = path.resolve(
@@ -84,20 +224,23 @@ export function installPlugin(options = {}) {
     // 2. Stage copy on same filesystem, rejecting symlinks/junctions
     copyTreeNoSymlinks(srcDir, stagingDir, srcDir);
 
-    // 3. Validate and patch mcp_config.json inside staging directory
+    // 3. Validate plugin.json and mcp_config.json strictly inside staging
+    validatePluginManifest(stagingDir);
+
     const mcpConfigPath = path.join(stagingDir, 'mcp_config.json');
     const mcpConfig = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
-    if (!mcpConfig?.mcpServers?.['skill-selector']) {
-      throw new Error('Invalid mcp_config.json: missing mcpServers["skill-selector"]');
+    const serverCfg = mcpConfig?.mcpServers?.['skill-selector'];
+    if (!serverCfg || !Array.isArray(serverCfg.args) || serverCfg.args.length === 0) {
+      throw new Error('Invalid mcp_config.json: missing mcpServers["skill-selector"].args');
     }
-    mcpConfig.mcpServers['skill-selector'].command = nodeBin;
+    serverCfg.command = nodeBin;
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8');
 
-    // 4. Smoke-verify staged server can load and initialize cleanly in isolation BEFORE replacing targetDir
+    // 4. Smoke-verify staged server via real stdio MCP handshake using configured args BEFORE replacing targetDir
     if (options.beforeSwapHook) {
-      options.beforeSwapHook(stagingDir);
+      await options.beforeSwapHook(stagingDir);
     }
-    verifyStagedServer(stagingDir, nodeBin);
+    await verifyStagedStdioHandshake(stagingDir, serverCfg);
 
     // 5. Transactional directory swap with rollback on failure
     if (fs.existsSync(targetDir)) {
@@ -112,7 +255,6 @@ export function installPlugin(options = {}) {
     }
     return targetDir;
   } catch (error) {
-    // Roll back to previous installation if swap failed mid-flight
     if (movedOldToBackup && !movedStagingToTarget && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
       try {
         fs.renameSync(backupDir, targetDir);
@@ -138,11 +280,12 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  try {
-    const installed = installPlugin();
-    console.log(`Installed Antigravity plugin cleanly to ${installed}`);
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : err);
-    process.exitCode = 1;
-  }
+  installPlugin()
+    .then(installed => {
+      console.log(`Installed Antigravity plugin cleanly to ${installed}`);
+    })
+    .catch(err => {
+      console.error(err instanceof Error ? err.message : err);
+      process.exitCode = 1;
+    });
 }

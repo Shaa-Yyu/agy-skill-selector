@@ -20,7 +20,7 @@ it.each(['\n', '\r\n'])('reads plain and quoted values with line separator %j', 
   expect(parseFrontmatter('---\nname: name#key # comment: with punctuation\n---').name).toBe('name#key');
 });
 
-it.each(['\n', '\r\n'])('parses multiline quoted and plain YAML scalars with %j', newline => {
+it.each(['\n', '\r\n'])('parses multiline quoted, plain, and next-line indented plain YAML scalars with %j', newline => {
   const doubleQuoted = [
     '---',
     'name: "Multi-line',
@@ -65,6 +65,23 @@ it.each(['\n', '\r\n'])('parses multiline quoted and plain YAML scalars with %j'
   expect(parseFrontmatter(plainMultiline)).toEqual({
     name: 'Plain Skill',
     description: 'First plain line second plain line',
+    body: 'Body',
+  });
+
+  // PARSE-01: Plain scalar starting on the next indented line
+  const nextLinePlain = [
+    '---',
+    'name:',
+    '  Indented Skill',
+    'description:',
+    '  First indented line',
+    '  second indented line',
+    '---',
+    'Body',
+  ].join(newline);
+  expect(parseFrontmatter(nextLinePlain)).toEqual({
+    name: 'Indented Skill',
+    description: 'First indented line second indented line',
     body: 'Body',
   });
 });

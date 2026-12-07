@@ -10,7 +10,7 @@ export const MAX_RECENT_IDS = 30;
 
 const LOCK_RETRY_MS = 15;
 const LOCK_TIMEOUT_MS = 5_000;
-const STALE_LOCK_MS = 10_000;
+const STALE_LOCK_FALLBACK_MS = 60_000;
 
 const idList = z.array(z.string().min(1));
 const preferencesSchema = z.object({
@@ -19,6 +19,12 @@ const preferencesSchema = z.object({
   defaultFilter: z.enum(['all', 'pinned', ...skillSources]),
 });
 export const preferencesPatchSchema = preferencesSchema.partial();
+
+interface LockPayload {
+  pid: number;
+  token: string;
+  createdAt: number;
+}
 
 function normalizePreferences(preferences: UserPreferences): UserPreferences {
   return {
@@ -30,6 +36,30 @@ function normalizePreferences(preferences: UserPreferences): UserPreferences {
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // EPERM means the process exists but belongs to another user/privilege level
+    return code === 'EPERM';
+  }
+}
+
+function parseLockPayload(raw: string): LockPayload | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<LockPayload>;
+    if (typeof parsed.pid === 'number' && typeof parsed.token === 'string' && typeof parsed.createdAt === 'number') {
+      return { pid: parsed.pid, token: parsed.token, createdAt: parsed.createdAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export class PreferencesStore {
@@ -69,43 +99,87 @@ export class PreferencesStore {
     return this.update(current => ({ ...current, recentIds: [...ids, ...current.recentIds] }));
   }
 
-  private async acquireFileLock(): Promise<() => Promise<void>> {
+  /**
+   * Safe stale-lock reaper: only evicts when the lock owner PID is confirmed dead (ESRCH)
+   * or the lock file is corrupt/exceeds the hard safety horizon, using atomic rename-to-reap
+   * so concurrent recoverers can never delete a freshly acquired lock created by another process.
+   */
+  private async tryReapDeadLock(): Promise<boolean> {
+    let raw: string;
+    let info: Awaited<ReturnType<typeof stat>>;
+    try {
+      info = await stat(this.lockFilename);
+      raw = await readFile(this.lockFilename, 'utf8');
+    } catch {
+      return true; // Lock already vanished
+    }
+
+    const payload = parseLockPayload(raw);
+    const ageMs = Date.now() - info.mtimeMs;
+    const ownerDead = payload ? !isPidAlive(payload.pid) : ageMs > 1_000;
+    const hardExpired = ageMs > STALE_LOCK_FALLBACK_MS;
+
+    if (!ownerDead && !hardExpired) {
+      return false;
+    }
+
+    // Re-verify content hasn't changed, then atomically rename to a unique reap path.
+    // Only the single winner of rename() deletes the old lock file.
+    const reapPath = `${this.lockFilename}.reap-${randomUUID()}`;
+    try {
+      const currentRaw = await readFile(this.lockFilename, 'utf8');
+      if (currentRaw !== raw) return false;
+      await rename(this.lockFilename, reapPath);
+      await rm(reapPath, { force: true });
+      return true;
+    } catch {
+      await rm(reapPath, { force: true }).catch(() => undefined);
+      return false;
+    }
+  }
+
+  private async verifyLockOwnership(expectedToken: string): Promise<boolean> {
+    try {
+      const current = parseLockPayload(await readFile(this.lockFilename, 'utf8'));
+      return current?.token === expectedToken;
+    } catch {
+      return false;
+    }
+  }
+
+  private async acquireFileLock(): Promise<{ token: string; release: () => Promise<void> }> {
     const directory = path.dirname(this.filename);
     await mkdir(directory, { recursive: true });
     const token = `${process.pid}:${Date.now()}:${randomUUID()}`;
+    const payload: LockPayload = { pid: process.pid, token, createdAt: Date.now() };
+    const serialized = JSON.stringify(payload);
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
 
     while (true) {
       try {
         const handle = await open(this.lockFilename, 'wx', 0o600);
         try {
-          await handle.writeFile(token, 'utf8');
+          await handle.writeFile(serialized, 'utf8');
         } finally {
           await handle.close();
         }
-        return async () => {
-          try {
-            const current = await readFile(this.lockFilename, 'utf8').catch(() => '');
-            if (current === token) {
-              await rm(this.lockFilename, { force: true });
+        return {
+          token,
+          release: async () => {
+            try {
+              if (await this.verifyLockOwnership(token)) {
+                await rm(this.lockFilename, { force: true });
+              }
+            } catch {
+              // Best-effort unlock
             }
-          } catch {
-            // Best-effort unlock
-          }
+          },
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
           throw error;
         }
-        // Check if existing lock is stale
-        try {
-          const info = await stat(this.lockFilename);
-          if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
-            await rm(this.lockFilename, { force: true });
-            continue;
-          }
-        } catch {
-          // Lock vanished concurrently; retry immediately
+        if (await this.tryReapDeadLock()) {
           continue;
         }
         if (Date.now() >= deadline) {
@@ -117,7 +191,6 @@ export class PreferencesStore {
   }
 
   private async atomicReplace(temporary: string): Promise<void> {
-    // On Windows, rename over an active reader can transiently hit EPERM/EBUSY
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         await rename(temporary, this.filename);
@@ -135,12 +208,15 @@ export class PreferencesStore {
 
   private update(transform: (current: UserPreferences) => UserPreferences): Promise<UserPreferences> {
     const write = this.pending.then(async () => {
-      const release = await this.acquireFileLock();
+      const { token, release } = await this.acquireFileLock();
       const directory = path.dirname(this.filename);
       const temporary = path.join(directory, `.preferences-${randomUUID()}.tmp`);
       try {
         const preferences = normalizePreferences(preferencesSchema.parse(transform(await this.load())));
         await writeFile(temporary, JSON.stringify(preferences, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+        if (!(await this.verifyLockOwnership(token))) {
+          throw new Error('Lost preferences lock ownership before commit');
+        }
         await this.atomicReplace(temporary);
         return preferences;
       } finally {

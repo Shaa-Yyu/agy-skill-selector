@@ -12,13 +12,21 @@ const workspaceFolders = ['.agents', '.agent', '_agents', '_agent'];
 export const MAX_METADATA_READ_BYTES = 64 * 1024;
 export const MAX_DETAIL_READ_BYTES = 128 * 1024;
 export const MAX_SKILLS_PER_SCAN = 500;
+export const MAX_CANDIDATES_PER_SCAN = 2_000;
+export const MAX_TOTAL_READ_BYTES = 8 * 1024 * 1024;
 
 export interface ScanOptions {
   workspacePath?: string;
+  /** Upper boundary root when walking upward toward .git (SEC-02). */
+  authorizedWorkspaceRoot?: string;
   homeDir?: string;
   includeShadowed?: boolean;
   /** Maximum number of skills returned per scan (defaults to MAX_SKILLS_PER_SCAN). */
   maxSkills?: number;
+  /** Maximum number of candidate folders visited per scan (defaults to MAX_CANDIDATES_PER_SCAN). */
+  maxCandidates?: number;
+  /** Maximum total bytes read across all candidates in a single scan (defaults to MAX_TOTAL_READ_BYTES). */
+  maxTotalReadBytes?: number;
 }
 
 export interface ScannedSkill {
@@ -48,6 +56,13 @@ interface SkillRoot {
   pluginName?: string;
 }
 
+interface SegmentIdentity {
+  segmentPath: string;
+  dev: number;
+  ino: number;
+  isDir: boolean;
+}
+
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
   return code === 'ENOENT' || code === 'ENOTDIR';
@@ -72,6 +87,54 @@ function isInside(parent: string, child: string): boolean {
 
 function normalizeName(name: string): string {
   return name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Verifies every path segment from a canonical trusted root down to a canonical file
+ * using lstat (rejecting any symbolic link or junction along the chain) and captures
+ * each segment's (dev, ino) identity so invariance can be re-checked after open().
+ */
+async function snapshotTrustedChain(
+  trustedRoot: string,
+  canonicalFile: string,
+): Promise<SegmentIdentity[] | null> {
+  if (!isInside(trustedRoot, canonicalFile)) return null;
+  const rootMeta = await lstat(trustedRoot);
+  if (rootMeta.isSymbolicLink() || !rootMeta.isDirectory()) return null;
+
+  const chain: SegmentIdentity[] = [{
+    segmentPath: trustedRoot,
+    dev: rootMeta.dev,
+    ino: rootMeta.ino,
+    isDir: true,
+  }];
+
+  const relSegments = path.relative(trustedRoot, canonicalFile).split(path.sep).filter(Boolean);
+  let cursor = trustedRoot;
+  for (let i = 0; i < relSegments.length; i++) {
+    cursor = path.join(cursor, relSegments[i]);
+    const meta = await lstat(cursor);
+    if (meta.isSymbolicLink()) return null;
+    const isLast = i === relSegments.length - 1;
+    if (isLast ? !meta.isFile() : !meta.isDirectory()) return null;
+    chain.push({
+      segmentPath: cursor,
+      dev: meta.dev,
+      ino: meta.ino,
+      isDir: !isLast,
+    });
+  }
+  return chain;
+}
+
+async function verifyChainUnchanged(chain: readonly SegmentIdentity[]): Promise<boolean> {
+  for (const item of chain) {
+    const meta = await lstat(item.segmentPath);
+    if (meta.isSymbolicLink()) return false;
+    if (item.isDir ? !meta.isDirectory() : !meta.isFile()) return false;
+    if (meta.dev !== item.dev || meta.ino !== item.ino) return false;
+  }
+  return true;
 }
 
 async function readBoundedTextFromHandle(
@@ -101,14 +164,19 @@ async function readBoundedTextFromHandle(
 }
 
 /**
- * Safely opens and reads a SKILL.md file while binding path containment,
- * symlink/junction verification, and file identity (dev/ino) to the opened FileHandle
- * to prevent TOCTOU directory-swap escapes.
+ * Safely opens and reads a SKILL.md file while:
+ * 1. Requiring every intermediate directory segment from the trusted root to the file to be
+ *    a non-symlink directory with verified (dev, ino) before open;
+ * 2. Opening with O_NOFOLLOW (where supported) and checking handle.stat() matches the
+ *    verified file identity (dev, ino);
+ * 3. Re-verifying the entire root-to-file directory chain (dev, ino) AFTER open to reject
+ *    concurrent intermediate directory swaps.
  */
-async function safeReadVerifiedSkillFile(
+export async function safeReadVerifiedSkillFile(
   candidatePath: string,
   allowedRoots: readonly string[],
   maxBytes: number,
+  hooks?: { afterPreVerifyBeforeOpen?: () => Promise<void> },
 ): Promise<{
   canonicalPath: string;
   text: string;
@@ -116,17 +184,19 @@ async function safeReadVerifiedSkillFile(
   fileSize: number;
   truncatedBytes: boolean;
 } | null> {
-  // 1. Canonicalize parent and target, verify target stays strictly inside allowedRoots
   const resolved = await realpath(candidatePath);
   if (path.basename(resolved).toUpperCase() !== 'SKILL.MD') return null;
-  if (!allowedRoots.some(root => isInside(root, resolved))) return null;
 
-  // Verify immediate directory and every intermediate segment within the matched root
   const matchedRoot = allowedRoots.find(root => isInside(root, resolved));
   if (!matchedRoot) return null;
 
-  const expectedMeta = await lstat(resolved);
-  if (!expectedMeta.isFile()) return null;
+  const chainBefore = await snapshotTrustedChain(matchedRoot, resolved);
+  if (!chainBefore) return null;
+  const expectedFile = chainBefore[chainBefore.length - 1];
+
+  if (hooks?.afterPreVerifyBeforeOpen) {
+    await hooks.afterPreVerifyBeforeOpen();
+  }
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -135,12 +205,17 @@ async function safeReadVerifiedSkillFile(
     const handleStat = await handle.stat();
     if (!handleStat.isFile()) return null;
 
-    // Bind identity of the opened descriptor to the verified canonical file
-    if (handleStat.dev !== expectedMeta.dev || handleStat.ino !== expectedMeta.ino) {
+    // Bind opened FileHandle identity strictly to the pre-verified chain leaf
+    if (handleStat.dev !== expectedFile.dev || handleStat.ino !== expectedFile.ino) {
       return null;
     }
 
-    // Re-verify canonical path after opening to close TOCTOU window on intermediate directories
+    // Re-verify every segment in the root-to-file chain after open so any swap is rejected
+    if (!(await verifyChainUnchanged(chainBefore))) {
+      return null;
+    }
+
+    // Also confirm the original candidate path still resolves to the exact verified file
     const rechecked = await realpath(candidatePath);
     if (rechecked !== resolved || !isInside(matchedRoot, rechecked)) {
       return null;
@@ -156,14 +231,14 @@ async function safeReadVerifiedSkillFile(
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ELOOP' || code === 'EISDIR') return null;
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENOENT') return null;
     throw error;
   } finally {
     await handle?.close().catch(() => undefined);
   }
 }
 
-async function workspaceBases(workspacePath: string): Promise<string[]> {
+async function workspaceBases(workspacePath: string, boundaryRoot?: string): Promise<string[]> {
   const bases = [workspacePath];
   let directory = workspacePath;
   while (true) {
@@ -173,8 +248,15 @@ async function workspaceBases(workspacePath: string): Promise<string[]> {
     } catch (error) {
       if (!isMissing(error)) throw error;
     }
+    // SEC-02: Never walk above the authorized workspace root
+    if (boundaryRoot && !isInside(boundaryRoot, directory)) {
+      return bases;
+    }
     const parent = path.dirname(directory);
     if (parent === directory) return [workspacePath];
+    if (boundaryRoot && !isSameOrInside(boundaryRoot, parent)) {
+      return bases;
+    }
     directory = parent;
     bases.push(directory);
   }
@@ -192,7 +274,6 @@ export async function readSkillDetail(
   const { body } = parseFrontmatter(read.text);
   const truncated = read.truncatedBytes || body.length > excerptLimit;
   const excerpt = body.slice(0, excerptLimit);
-  // Estimate/report exact body length when file was not byte-truncated
   const bodyLength = read.truncatedBytes
     ? Math.max(body.length, read.fileSize - (read.text.length - body.length))
     : body.length;
@@ -203,6 +284,8 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
   const warnings: string[] = [];
   const roots: SkillRoot[] = [];
   const maxSkills = Math.max(1, options.maxSkills ?? MAX_SKILLS_PER_SCAN);
+  const maxCandidates = Math.max(1, options.maxCandidates ?? MAX_CANDIDATES_PER_SCAN);
+  const maxTotalReadBytes = Math.max(1, options.maxTotalReadBytes ?? MAX_TOTAL_READ_BYTES);
   const ignoreMissing = (location: string, error: unknown) => {
     if (!isMissing(error)) warnings.push(`Could not scan ${location} (${(error as NodeJS.ErrnoException).code ?? 'error'}).`);
   };
@@ -236,6 +319,14 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
   }
 
   let workspacePath: string | null = null;
+  let authorizedRoot: string | undefined;
+  if (options.authorizedWorkspaceRoot) {
+    try {
+      authorizedRoot = await realpath(path.resolve(options.authorizedWorkspaceRoot));
+    } catch {
+      authorizedRoot = undefined;
+    }
+  }
   if (options.workspacePath) {
     try {
       const resolved = await realpath(path.resolve(options.workspacePath));
@@ -248,7 +339,7 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
   if (workspacePath) {
     let bases = [workspacePath];
     try {
-      bases = await workspaceBases(workspacePath);
+      bases = await workspaceBases(workspacePath, authorizedRoot);
     } catch (error) {
       ignoreMissing(workspacePath, error);
     }
@@ -284,6 +375,8 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
   const seenPaths = new Set<string>();
   const winners = new Map<string, SkillSource>();
   const ids = new Set<string>();
+  let visitedCandidates = 0;
+  let totalReadBytes = 0;
   let capped = false;
 
   for (const root of roots) {
@@ -294,14 +387,32 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
         warnings.push(`Skill scan capped at ${maxSkills} skills.`);
         break;
       }
+      if (visitedCandidates >= maxCandidates) {
+        capped = true;
+        warnings.push(`Skill scan candidate budget reached (${maxCandidates} entries).`);
+        break;
+      }
+      if (totalReadBytes >= maxTotalReadBytes) {
+        capped = true;
+        warnings.push(`Skill scan read budget reached (${maxTotalReadBytes} bytes).`);
+        break;
+      }
+      visitedCandidates++;
 
       const candidate = path.join(root.directory, folder, 'SKILL.md');
       try {
-        const verified = await safeReadVerifiedSkillFile(candidate, trustedRoots, MAX_METADATA_READ_BYTES);
+        const remainingBytes = Math.min(MAX_METADATA_READ_BYTES, maxTotalReadBytes - totalReadBytes);
+        const verified = await safeReadVerifiedSkillFile(candidate, trustedRoots, remainingBytes);
         if (!verified) {
           warnings.push(`Skipped skill outside its discovery locations: ${candidate}`);
           continue;
         }
+        totalReadBytes += verified.bytesRead;
+        if (verified.truncatedBytes && totalReadBytes >= maxTotalReadBytes) {
+          capped = true;
+          warnings.push(`Skill scan read budget reached (${maxTotalReadBytes} bytes).`);
+        }
+
         const file = verified.canonicalPath;
         const pathKey = process.platform === 'win32' ? file.toLowerCase() : file;
         if (seenPaths.has(pathKey)) continue;

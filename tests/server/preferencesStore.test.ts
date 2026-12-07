@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { build as esbuild } from 'esbuild';
 import { expect, it } from 'vitest';
 import { MAX_PINNED_IDS, MAX_RECENT_IDS, PreferencesStore } from '../../src/server/preferencesStore.js';
 import { useTempDirectory } from './fixture.js';
@@ -61,12 +62,21 @@ it('allows retry after filesystem and validation errors without changing saved p
   expect(await readdir(blocked)).toEqual(['preferences.json']);
 });
 
-it('preserves independent field updates across two concurrent OS processes', async () => {
+it('STATE-01 & TEST-01: preserves independent field updates across two concurrent OS processes built directly from source', async () => {
   const dataDir = path.join(temp(), 'multi-proc');
+  const compiledStore = path.join(temp(), 'compiled-preferencesStore.mjs');
   await mkdir(dataDir, { recursive: true });
-  const storeModuleUrl = pathToFileURL(
-    path.resolve(process.cwd(), 'dist', 'server', 'server', 'preferencesStore.js'),
-  ).href;
+
+  // Build directly from current TypeScript source (no dependency on pre-built dist/)
+  await esbuild({
+    entryPoints: [path.resolve(process.cwd(), 'src', 'server', 'preferencesStore.ts')],
+    outfile: compiledStore,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+  });
+  const storeModuleUrl = pathToFileURL(compiledStore).href;
 
   function runWorker(patchJson: string): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -97,4 +107,27 @@ it('preserves independent field updates across two concurrent OS processes', asy
   const final = await new PreferencesStore(dataDir).load();
   expect(final.pinnedIds).toEqual(['workspace:proc-a']);
   expect(final.defaultFilter).toBe('plugin');
+});
+
+it('STATE-01: safely reaps a dead-PID stale lock under concurrent recovery without losing updates', async () => {
+  const dataDir = path.join(temp(), 'stale-lock-dir');
+  await mkdir(dataDir, { recursive: true });
+  // Write a lock owned by a non-existent PID
+  await writeFile(
+    path.join(dataDir, '.preferences.lock'),
+    JSON.stringify({ pid: 999_999_999, token: 'dead-token', createdAt: Date.now() - 5_000 }),
+    'utf8',
+  );
+
+  const storeA = new PreferencesStore(dataDir);
+  const storeB = new PreferencesStore(dataDir);
+  await Promise.all([
+    storeA.save({ pinnedIds: ['workspace:recovered-a'] }),
+    storeB.save({ defaultFilter: 'builtin' }),
+  ]);
+
+  const final = await new PreferencesStore(dataDir).load();
+  expect(final.pinnedIds).toEqual(['workspace:recovered-a']);
+  expect(final.defaultFilter).toBe('builtin');
+  expect(await readdir(dataDir)).toEqual(['preferences.json']);
 });

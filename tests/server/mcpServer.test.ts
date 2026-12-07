@@ -1,16 +1,17 @@
-import { readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { expect, it } from 'vitest';
-import { APP_RESOURCE_MIME, APP_RESOURCE_URI } from '../../src/shared/types.js';
+import { APP_RESOURCE_MIME, APP_RESOURCE_URI, type ListSkillsResult } from '../../src/shared/types.js';
 import { createMcpServer, parseCliArgs } from '../../src/server/index.js';
+import { enforcePayloadBudget } from '../../src/server/mcpServer.js';
 import { useTempDirectory, writeSkill } from './fixture.js';
 
 const temp = useTempDirectory();
 
-it('exposes the picker UI and executes every tool over the MCP protocol', async () => {
+it('exposes the picker UI to UI-capable clients and executes every tool over the MCP protocol', async () => {
   const workspacePath = path.join(temp(), 'primary');
   const allowedOther = path.join(temp(), 'allowed-other');
   const unauthorizedOther = path.join(temp(), 'unauthorized-other');
@@ -31,7 +32,10 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
     appHtmlPath,
     homeDir: path.join(temp(), 'empty-home'),
   });
-  const client = new Client({ name: 'skill-picker-test', version: '1.0.0' });
+  const client = new Client(
+    { name: 'skill-picker-ui-test', version: '1.0.0' },
+    { capabilities: { experimental: { 'io.modelcontextprotocol/ui': {} } } },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const call = (name: string, args?: Record<string, unknown>) =>
     client.callTool({ name, arguments: args }, CallToolResultSchema);
@@ -56,13 +60,11 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
     expect((await client.listResources()).resources).toEqual([{ name: 'Skill Picker', ...resource }]);
     expect((await client.readResource({ uri: APP_RESOURCE_URI })).contents).toEqual([{ ...resource, text: html }]);
 
-    // MCP-01: Text-only client (no UI extension advertised) receives readable skill list in content
     const id = 'workspace:formatter';
     const opened = await call('open_skill_picker', {});
     const openedText = (opened.content[0] as { type: string; text: string }).text;
-    expect(openedText).toContain('Discovered 1 matching skills (text mode):');
+    expect(openedText).toContain('Skill Picker opened with 1 matching skills.');
     expect(openedText).toContain('Formatter [workspace]');
-    expect(openedText).toContain('Format YAML');
     expect(opened.structuredContent).toMatchObject({
       skills: [{ id, skillFilePath: await realpath(skillFile) }],
       counts: { total: 1, workspace: 1, pinned: 0 },
@@ -128,33 +130,92 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
   }
 });
 
-it('adapts open_skill_picker text summary when client advertises UI capabilities', async () => {
-  const workspacePath = path.join(temp(), 'ui-ws');
+it('MCP-01: strips UI panel metadata in tools/list and returns text mode for text-only clients', async () => {
+  const workspacePath = path.join(temp(), 'text-ws');
   await writeSkill(path.join(workspacePath, '.agents', 'skills'), 'alpha', '---\nname: Alpha\ndescription: Alpha helper\n---\n# Alpha');
   const appHtmlPath = path.join(temp(), 'app.html');
   await writeFile(appHtmlPath, '<!doctype html>');
   const server = createMcpServer({
     workspacePath,
-    dataDir: path.join(temp(), 'ui-data'),
+    dataDir: path.join(temp(), 'text-data'),
     appHtmlPath,
     homeDir: path.join(temp(), 'empty-home'),
   });
-  const client = new Client(
-    { name: 'antigravity-ui-test', version: '1.0.0' },
-    { capabilities: { experimental: { 'io.modelcontextprotocol/ui': {} } } },
-  );
+  const textOnlyClient = new Client({ name: 'cli-text-only', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(serverTransport);
+    await textOnlyClient.connect(clientTransport);
+    const tools = (await textOnlyClient.listTools()).tools;
+    expect(tools[0].name).toBe('open_skill_picker');
+    expect(tools[0]._meta).toBeUndefined();
+
+    const opened = await textOnlyClient.callTool({ name: 'open_skill_picker', arguments: {} }, CallToolResultSchema);
+    const text = (opened.content[0] as { text: string }).text;
+    expect(text).toContain('Discovered 1 matching skills (text mode):');
+    expect(text).toContain('Alpha [workspace] — Alpha helper');
+  } finally {
+    await textOnlyClient.close();
+    await server.close();
+  }
+});
+
+it('SEC-02: prevents scanning parent git repo skills above the authorized workspace root', async () => {
+  const repoRoot = path.join(temp(), 'parent-repo');
+  const subPkg = path.join(repoRoot, 'packages', 'sub');
+  await mkdir(subPkg, { recursive: true });
+  await writeFile(path.join(repoRoot, '.git'), 'gitdir: ../fake');
+  await writeSkill(path.join(repoRoot, '.agents', 'skills'), 'parent-only', '---\nname: ParentOnly\n---\n# Parent');
+  await writeSkill(path.join(subPkg, '.agents', 'skills'), 'sub-only', '---\nname: SubOnly\n---\n# Sub');
+  const appHtmlPath = path.join(temp(), 'app.html');
+  await writeFile(appHtmlPath, '<!doctype html>');
+
+  const server = createMcpServer({
+    workspacePath: subPkg,
+    allowedWorkspaceRoots: [subPkg],
+    dataDir: path.join(temp(), 'sub-data'),
+    appHtmlPath,
+    homeDir: path.join(temp(), 'empty-home'),
+  });
+  const client = new Client({ name: 'sub-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    const opened = await client.callTool({ name: 'open_skill_picker', arguments: {} }, CallToolResultSchema);
-    const text = (opened.content[0] as { text: string }).text;
-    expect(text).toContain('Skill Picker opened with 1 matching skills.');
-    expect(text).toContain('Alpha [workspace]');
+    const listed = await client.callTool({ name: 'app_list_skills', arguments: {} }, CallToolResultSchema);
+    const sc = listed.structuredContent as unknown as ListSkillsResult;
+    expect(sc.skills.map(s => s.name)).toEqual(['SubOnly']);
   } finally {
     await client.close();
     await server.close();
   }
+});
+
+it('SEC-03: enforces full serialized payload byte budget across skills, warnings, and preferences', () => {
+  const hugeResult: ListSkillsResult = {
+    skills: Array.from({ length: 100 }, (_, i) => ({
+      id: `workspace:s${i}`,
+      name: `Skill ${i}`,
+      description: 'D'.repeat(400),
+      source: 'workspace',
+      skillFilePath: `/ws/s${i}/SKILL.md`,
+      skillDir: `/ws/s${i}`,
+    })),
+    preferences: {
+      pinnedIds: Array.from({ length: 50 }, (_, i) => `workspace:${'p'.repeat(40)}${i}`),
+      recentIds: Array.from({ length: 30 }, (_, i) => `workspace:${'r'.repeat(40)}${i}`),
+      defaultFilter: 'all',
+    },
+    counts: { total: 100, workspace: 100, global: 0, plugin: 0, builtin: 0, pinned: 50 },
+    workspacePath: '/ws',
+    warnings: Array.from({ length: 60 }, (_, i) => `Warning ${i}: ` + 'W'.repeat(500)),
+    scannedAt: new Date().toISOString(),
+  };
+
+  const budget = 4_096;
+  const bounded = enforcePayloadBudget(hugeResult, budget);
+  expect(Buffer.byteLength(JSON.stringify(bounded), 'utf8')).toBeLessThanOrEqual(budget);
+  expect(bounded.warnings.length).toBeLessThanOrEqual(21);
 });
 
 it('resolves CLI paths, allowed workspaces, and gives --app-html precedence over the environment', () => {

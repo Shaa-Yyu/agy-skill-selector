@@ -13,10 +13,16 @@ import { PreferencesStore, preferencesPatchSchema } from './preferencesStore.js'
 import { isSameOrInside, readSkillDetail, scanSkills, skillSources } from './skillScanner.js';
 
 const EXCERPT_LIMIT = 4_000;
-const MAX_PAYLOAD_BYTES = 512 * 1024;
+export const MAX_PAYLOAD_BYTES = 512 * 1024;
+const MAX_WARNINGS_IN_PAYLOAD = 20;
+const MAX_WARNING_CHARS = 240;
 const MAX_TEXT_SUMMARY_ITEMS = 50;
 const MAX_TEXT_SUMMARY_CHARS = 8_000;
 
+const OPEN_PICKER_UI_META = {
+  ui: { resourceUri: APP_RESOURCE_URI },
+  'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Skill Picker' }] },
+};
 const appOnly = { ui: { visibility: ['app'] } };
 const workspacePathSchema = z.string().min(1).optional();
 const idSchema = z.string().min(1);
@@ -67,17 +73,50 @@ function formatReadableSkillSummary(skills: SkillItem[], uiSupported: boolean): 
   return lines.join('\n');
 }
 
-function enforcePayloadBudget(result: ListSkillsResult): ListSkillsResult {
-  const serializedSize = Buffer.byteLength(JSON.stringify(result), 'utf8');
-  if (serializedSize <= MAX_PAYLOAD_BYTES) return result;
+export function enforcePayloadBudget(result: ListSkillsResult, maxBytes = MAX_PAYLOAD_BYTES): ListSkillsResult {
+  // Bound warnings first so oversized warning lists cannot starve skills or blow the byte cap
+  const boundedWarnings = result.warnings
+    .slice(0, MAX_WARNINGS_IN_PAYLOAD)
+    .map(w => (w.length > MAX_WARNING_CHARS ? w.slice(0, MAX_WARNING_CHARS - 1) + '…' : w));
+  if (result.warnings.length > MAX_WARNINGS_IN_PAYLOAD) {
+    boundedWarnings.push(`... (${result.warnings.length - MAX_WARNINGS_IN_PAYLOAD} additional warnings omitted)`);
+  }
+
+  const candidate: ListSkillsResult = {
+    ...result,
+    warnings: boundedWarnings,
+    preferences: {
+      pinnedIds: [...result.preferences.pinnedIds],
+      recentIds: [...result.preferences.recentIds],
+      defaultFilter: result.preferences.defaultFilter,
+    },
+  };
+
+  if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxBytes) {
+    return candidate;
+  }
 
   const kept: SkillItem[] = [];
-  const base: ListSkillsResult = { ...result, skills: kept, warnings: [...result.warnings] };
   const truncationNotice = 'Skill list truncated to stay within host payload size budget.';
-  base.warnings.push(truncationNotice);
+  const base: ListSkillsResult = {
+    ...candidate,
+    skills: kept,
+    warnings: [...candidate.warnings.slice(0, Math.max(0, MAX_WARNINGS_IN_PAYLOAD - 1)), truncationNotice],
+  };
 
-  let budget = MAX_PAYLOAD_BYTES - Buffer.byteLength(JSON.stringify(base), 'utf8');
-  for (const skill of result.skills) {
+  // If even empty-skills metadata exceeds maxBytes (e.g. huge preference IDs), trim warnings & preferences safely
+  while (Buffer.byteLength(JSON.stringify(base), 'utf8') > maxBytes && base.warnings.length > 1) {
+    base.warnings.shift();
+  }
+  while (Buffer.byteLength(JSON.stringify(base), 'utf8') > maxBytes && base.preferences.recentIds.length > 0) {
+    base.preferences.recentIds.pop();
+  }
+  while (Buffer.byteLength(JSON.stringify(base), 'utf8') > maxBytes && base.preferences.pinnedIds.length > 0) {
+    base.preferences.pinnedIds.pop();
+  }
+
+  let budget = Math.max(0, maxBytes - Buffer.byteLength(JSON.stringify(base), 'utf8'));
+  for (const skill of candidate.skills) {
     const itemBytes = Buffer.byteLength(JSON.stringify(skill), 'utf8') + 2;
     if (itemBytes > budget) break;
     kept.push(skill);
@@ -91,17 +130,34 @@ export function createMcpServer(options: ServerOptions): McpServer {
   const store = new PreferencesStore(options.dataDir);
 
   async function resolveAuthorizedWorkspace(requestedWorkspace?: string): Promise<
-    { ok: true; workspacePath?: string } | { ok: false; error: string }
+    { ok: true; workspacePath?: string; authorizedRoot?: string } | { ok: false; error: string }
   > {
     const configuredRoots = options.allowedWorkspaceRoots?.length
       ? options.allowedWorkspaceRoots
       : (options.workspacePath ? [options.workspacePath] : []);
 
-    if (!requestedWorkspace) {
-      return { ok: true, workspacePath: options.workspacePath };
+    const canonicalRoots: string[] = [];
+    for (const root of configuredRoots) {
+      try {
+        canonicalRoots.push(await realpath(path.resolve(root)));
+      } catch {
+        // Ignore unresolvable configured root
+      }
     }
 
-    // If no workspace roots are configured at all, deny arbitrary workspace escalation unless explicitly allowed
+    if (!requestedWorkspace) {
+      let defaultRoot: string | undefined;
+      if (options.workspacePath) {
+        try {
+          const canonicalDefault = await realpath(path.resolve(options.workspacePath));
+          defaultRoot = canonicalRoots.find(root => isSameOrInside(root, canonicalDefault)) ?? canonicalDefault;
+        } catch {
+          defaultRoot = canonicalRoots[0];
+        }
+      }
+      return { ok: true, workspacePath: options.workspacePath, authorizedRoot: defaultRoot };
+    }
+
     if (configuredRoots.length === 0) {
       return { ok: false, error: 'Workspace path is not authorized by server configuration.' };
     }
@@ -116,28 +172,20 @@ export function createMcpServer(options: ServerOptions): McpServer {
       return { ok: false, error: `Requested workspacePath could not be resolved: ${requestedWorkspace}` };
     }
 
-    const canonicalRoots: string[] = [];
-    for (const root of configuredRoots) {
-      try {
-        canonicalRoots.push(await realpath(path.resolve(root)));
-      } catch {
-        // Ignore unresolvable configured root
-      }
-    }
-
-    if (!canonicalRoots.some(root => isSameOrInside(root, canonicalRequested))) {
+    const matchedRoot = canonicalRoots.find(root => isSameOrInside(root, canonicalRequested));
+    if (!matchedRoot) {
       return {
         ok: false,
         error: 'Requested workspacePath is outside authorized workspace roots.',
       };
     }
 
-    return { ok: true, workspacePath: canonicalRequested };
+    return { ok: true, workspacePath: canonicalRequested, authorizedRoot: matchedRoot };
   }
 
   function clientSupportsAppsUi(): boolean {
     const caps = server.server.getClientCapabilities() as Record<string, unknown> | undefined;
-    if (!caps) return true;
+    if (!caps) return false;
     const extensions = caps.extensions as Record<string, unknown> | undefined;
     const experimental = caps.experimental as Record<string, unknown> | undefined;
     if (extensions && ('io.modelcontextprotocol/ui' in extensions || 'com.google.antigravity/ui' in extensions)) {
@@ -146,12 +194,11 @@ export function createMcpServer(options: ServerOptions): McpServer {
     if (experimental && ('io.modelcontextprotocol/ui' in experimental || 'ui' in experimental)) {
       return true;
     }
-    // If client explicitly reported capabilities without any UI extension, treat as text-mode client
     return false;
   }
 
-  const scan = (workspacePath?: string, includeShadowed?: boolean) =>
-    scanSkills({ workspacePath, homeDir: options.homeDir, includeShadowed });
+  const scan = (workspacePath?: string, authorizedWorkspaceRoot?: string, includeShadowed?: boolean) =>
+    scanSkills({ workspacePath, authorizedWorkspaceRoot, homeDir: options.homeDir, includeShadowed });
 
   async function listSkills(args: {
     workspacePath?: string;
@@ -163,7 +210,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
     if (!auth.ok) return auth;
 
     const [{ skills: entries, workspacePath, warnings, scannedAt }, preferences] = await Promise.all([
-      scan(auth.workspacePath, args.includeShadowed),
+      scan(auth.workspacePath, auth.authorizedRoot, args.includeShadowed),
       store.load(),
     ]);
     const pinned = new Set(preferences.pinnedIds);
@@ -195,18 +242,20 @@ export function createMcpServer(options: ServerOptions): McpServer {
     }],
   }));
 
-  server.registerTool('open_skill_picker', {
+  const openPickerTool = server.registerTool('open_skill_picker', {
     description: 'Open the Skill Picker and discover available skills.',
     inputSchema: listSchema,
-    _meta: {
-      ui: { resourceUri: APP_RESOURCE_URI },
-      'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Skill Picker' }] },
-    },
+    _meta: OPEN_PICKER_UI_META,
   }, async args => {
     const listed = await listSkills(args);
     if (!listed.ok) return toolError(listed.error);
     return toolResult(listed.result, formatReadableSkillSummary(listed.result.skills, clientSupportsAppsUi()));
   });
+
+  // MCP-01: Negotiate UI metadata in tools/list based on client's advertised MCP Apps UI capability
+  server.server.oninitialized = () => {
+    openPickerTool._meta = clientSupportsAppsUi() ? OPEN_PICKER_UI_META : undefined;
+  };
 
   server.registerTool('app_list_skills', {
     description: 'List discovered skills and preferences.',
@@ -226,7 +275,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
     const auth = await resolveAuthorizedWorkspace(workspacePath);
     if (!auth.ok) return toolError(auth.error);
 
-    const { skills, trustedRoots } = await scan(auth.workspacePath, true);
+    const { skills, trustedRoots } = await scan(auth.workspacePath, auth.authorizedRoot, true);
     const entry = skills.find(({ skill }) => skill.id === id);
     if (!entry) return toolError('Skill ID was not found in the scanned workspace.');
 
@@ -259,7 +308,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
     const auth = await resolveAuthorizedWorkspace(workspacePath);
     if (!auth.ok) return toolError(auth.error);
 
-    const { skills } = await scan(auth.workspacePath, true);
+    const { skills } = await scan(auth.workspacePath, auth.authorizedRoot, true);
     const context = buildContext(selectedIds, new Map(skills.map(({ skill }) => [skill.id, skill])));
     const result: BuildContextResult = {
       ...context,

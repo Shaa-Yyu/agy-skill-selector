@@ -44,12 +44,36 @@ export function copyTreeNoSymlinks(src, dest, allowedRoot = src) {
   visit(src, dest);
 }
 
+function assertNoSymlinksUnderRoot(targetPath, allowedRoot) {
+  const canonicalRoot = fs.realpathSync(allowedRoot);
+  if (!isSameOrInside(allowedRoot, targetPath)) {
+    throw new Error(`Input file lies outside allowed directory (${allowedRoot}): ${targetPath}`);
+  }
+  const relSegments = path.relative(allowedRoot, targetPath).split(path.sep).filter(Boolean);
+  let cursor = allowedRoot;
+  for (const segment of relSegments) {
+    cursor = path.join(cursor, segment);
+    const stat = fs.lstatSync(cursor);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to bundle symbolic link or junction: ${cursor}`);
+    }
+  }
+  const resolved = fs.realpathSync(targetPath);
+  if (!isSameOrInside(canonicalRoot, resolved)) {
+    throw new Error(`Input file resolves outside allowed root (${canonicalRoot}): ${targetPath}`);
+  }
+}
+
 export async function buildPluginBundle(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot);
   const outDir = path.resolve(options.outDir ?? path.join(repoRoot, 'dist-plugin'));
-  const pluginSrcDir = path.join(repoRoot, 'plugin');
-  const compiledServerEntry = path.join(repoRoot, 'dist', 'server', 'server', 'index.js');
-  const distAppHtml = path.join(repoRoot, 'dist', 'app', 'index.html');
+  const pluginSrcDir = path.resolve(options.pluginSrcDir ?? path.join(repoRoot, 'plugin'));
+  const serverBuildRoot = path.resolve(options.serverBuildRoot ?? path.join(repoRoot, 'dist', 'server'));
+  const compiledServerEntry = path.resolve(
+    options.compiledServerEntry ?? path.join(serverBuildRoot, 'server', 'index.js'),
+  );
+  const distAppHtml = path.resolve(options.appHtmlPath ?? path.join(repoRoot, 'dist', 'app', 'index.html'));
+  const nodeModulesRoot = path.resolve(options.nodeModulesRoot ?? path.join(repoRoot, 'node_modules'));
 
   if (!fs.existsSync(compiledServerEntry)) {
     throw new Error(`Missing compiled server entry: ${compiledServerEntry}. Run npm run build:server first.`);
@@ -58,15 +82,43 @@ export async function buildPluginBundle(options = {}) {
     throw new Error(`Missing built single-file app: ${distAppHtml}. Run npm run build:app first.`);
   }
 
-  // Verify app HTML is a regular file inside repoRoot (no symlink escape)
+  // PKG-03: Enforce identical symlink & containment checks on server entry and built app HTML
+  assertNoSymlinksUnderRoot(compiledServerEntry, serverBuildRoot);
   const appStat = fs.lstatSync(distAppHtml);
   if (appStat.isSymbolicLink() || !appStat.isFile()) {
     throw new Error(`Built app HTML must be a regular file (not symlink): ${distAppHtml}`);
   }
-  const canonicalRepo = fs.realpathSync(repoRoot);
-  if (!isSameOrInside(canonicalRepo, fs.realpathSync(distAppHtml))) {
-    throw new Error(`Built app HTML resolves outside repository root: ${distAppHtml}`);
+  const canonicalAppRoot = fs.realpathSync(path.dirname(distAppHtml));
+  if (!isSameOrInside(canonicalAppRoot, fs.realpathSync(distAppHtml))) {
+    throw new Error(`Built app HTML resolves outside its output directory: ${distAppHtml}`);
   }
+
+  const canonicalServerRoot = fs.realpathSync(serverBuildRoot);
+  const canonicalNodeModules = fs.existsSync(nodeModulesRoot) ? fs.realpathSync(nodeModulesRoot) : null;
+
+  // PKG-03: Constrain every module loaded by esbuild to either serverBuildRoot (no symlinks) or node_modules
+  const enforceInputRootsPlugin = {
+    name: 'enforce-allowed-input-roots',
+    setup(build) {
+      build.onLoad({ filter: /.*/ }, args => {
+        if (args.namespace !== 'file') return null;
+        const filePath = path.resolve(args.path);
+        if (isSameOrInside(serverBuildRoot, filePath)) {
+          assertNoSymlinksUnderRoot(filePath, serverBuildRoot);
+          return null;
+        }
+        const resolved = fs.realpathSync(filePath);
+        if (isSameOrInside(canonicalServerRoot, resolved)) {
+          assertNoSymlinksUnderRoot(filePath, serverBuildRoot);
+          return null;
+        }
+        if (canonicalNodeModules && isSameOrInside(canonicalNodeModules, resolved)) {
+          return null;
+        }
+        throw new Error(`Refusing to bundle file outside allowed build/dependency roots: ${filePath}`);
+      });
+    },
+  };
 
   const parentDir = path.dirname(outDir);
   fs.mkdirSync(parentDir, { recursive: true });
@@ -78,8 +130,7 @@ export async function buildPluginBundle(options = {}) {
     // 1. Copy plugin metadata, assets, skills, mcp_config template (strictly rejecting symlinks)
     copyTreeNoSymlinks(pluginSrcDir, stagingDir, pluginSrcDir);
 
-    // 2. Bundle compiled server + all runtime dependencies (@modelcontextprotocol/sdk, zod, etc.)
-    // into a single self-contained ESM file so dist-plugin works in any isolated directory without npm install.
+    // 2. Bundle compiled server + runtime dependencies into a self-contained ESM file
     const bundledServerOut = path.join(stagingDir, 'server', 'server', 'index.js');
     fs.mkdirSync(path.dirname(bundledServerOut), { recursive: true });
     await esbuild({
@@ -89,8 +140,10 @@ export async function buildPluginBundle(options = {}) {
       platform: 'node',
       format: 'esm',
       target: 'node20',
+      nodePaths: [nodeModulesRoot],
       sourcemap: false,
       minify: false,
+      plugins: [enforceInputRootsPlugin],
       banner: {
         js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
       },

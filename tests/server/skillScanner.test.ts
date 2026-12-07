@@ -1,7 +1,12 @@
-import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { MAX_METADATA_READ_BYTES, readSkillDetail, scanSkills } from '../../src/server/skillScanner.js';
+import {
+  MAX_METADATA_READ_BYTES,
+  readSkillDetail,
+  safeReadVerifiedSkillFile,
+  scanSkills,
+} from '../../src/server/skillScanner.js';
 import { useTempDirectory, writeSkill } from './fixture.js';
 
 const temp = useTempDirectory();
@@ -68,6 +73,47 @@ it('deduplicates realpath aliases and rejects links to files outside skill roots
   expect(result.skills[0].body).toBe('# Allowed');
 });
 
+it('SEC-01: rejects skill read if an intermediate directory is swapped to an outside junction before open', async () => {
+  const trustedRoot = path.join(temp(), 'trusted-root');
+  const outsideDir = path.join(temp(), 'outside-secret');
+  const skillFile = await writeSkill(trustedRoot, 'victim', '# Safe');
+  await writeSkill(outsideDir, 'evil', '# Stolen Secret');
+  const canonicalRoot = await realpath(trustedRoot);
+  const victimDir = path.dirname(skillFile);
+
+  const read = await safeReadVerifiedSkillFile(
+    skillFile,
+    [canonicalRoot],
+    4_096,
+    {
+      afterPreVerifyBeforeOpen: async () => {
+        // Simulate concurrent intermediate directory swap before open()
+        await rename(victimDir, path.join(temp(), 'moved-victim'));
+        await symlink(path.join(outsideDir, 'evil'), victimDir, 'junction');
+      },
+    },
+  );
+  expect(read).toBeNull();
+});
+
+it('SEC-02: stops upward .git discovery at authorizedWorkspaceRoot boundary', async () => {
+  const repo = path.join(temp(), 'mono-repo');
+  const authorizedSubdir = path.join(repo, 'packages', 'allowed');
+  const nestedCwd = path.join(authorizedSubdir, 'src');
+  const homeDir = path.join(temp(), 'empty-home');
+  await mkdir(nestedCwd, { recursive: true });
+  await writeFile(path.join(repo, '.git'), 'gitdir: ../fake');
+  await writeSkill(path.join(repo, '.agents', 'skills'), 'parent-secret', '---\nname: Parent Secret\n---\n# Parent');
+  await writeSkill(path.join(authorizedSubdir, '.agents', 'skills'), 'allowed-skill', '---\nname: Allowed Skill\n---\n# Allowed');
+
+  const scanned = await scanSkills({
+    workspacePath: nestedCwd,
+    authorizedWorkspaceRoot: authorizedSubdir,
+    homeDir,
+  });
+  expect(scanned.skills.map(s => s.skill.name)).toEqual(['Allowed Skill']);
+});
+
 it('keeps a non-git workspace local and reports missing explicit workspaces', async () => {
   const workspacePath = path.join(temp(), 'parent', 'cwd');
   const homeDir = path.join(temp(), 'missing-home');
@@ -80,7 +126,7 @@ it('keeps a non-git workspace local and reports missing explicit workspaces', as
   expect(invalid.warnings).toHaveLength(1);
 });
 
-it('bounds file reads during listing, caps large scans, and loads details safely on demand', async () => {
+it('SEC-03: bounds file reads, enforces candidate and total byte budgets, and loads details on demand', async () => {
   const workspacePath = path.join(temp(), 'bounded-ws');
   const homeDir = path.join(temp(), 'empty-home');
   const skillsDir = path.join(workspacePath, '.agents', 'skills');
@@ -90,9 +136,16 @@ it('bounds file reads during listing, caps large scans, and loads details safely
     await writeSkill(skillsDir, `extra-${i}`, `---\nname: Extra ${i}\ndescription: Desc ${i}\n---\nBody ${i}`);
   }
 
-  const capped = await scanSkills({ workspacePath, homeDir, maxSkills: 3 });
-  expect(capped.skills).toHaveLength(3);
-  expect(capped.warnings.join('\n')).toContain('capped at 3');
+  const cappedBySkills = await scanSkills({ workspacePath, homeDir, maxSkills: 3 });
+  expect(cappedBySkills.skills).toHaveLength(3);
+  expect(cappedBySkills.warnings.join('\n')).toContain('capped at 3');
+
+  const cappedByCandidates = await scanSkills({ workspacePath, homeDir, maxCandidates: 2 });
+  expect(cappedByCandidates.skills.length).toBeLessThanOrEqual(2);
+  expect(cappedByCandidates.warnings.join('\n')).toContain('candidate budget reached');
+
+  const cappedByBytes = await scanSkills({ workspacePath, homeDir, maxTotalReadBytes: 1_024 });
+  expect(cappedByBytes.warnings.join('\n')).toContain('read budget reached');
 
   const full = await scanSkills({ workspacePath, homeDir });
   const hugeEntry = full.skills.find(s => s.skill.name === 'Huge Skill');

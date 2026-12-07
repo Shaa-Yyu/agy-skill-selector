@@ -4,6 +4,7 @@ import type {
   ListSkillsResult,
   PreferencesResult,
   SkillItem,
+  SkillSource,
   UserPreferences,
 } from '../../src/shared/types.js';
 import type { HostCapabilitiesSummary, PickerHostBridge } from '../../src/app/hostBridge.js';
@@ -118,12 +119,12 @@ function createElements(): { els: SkillPickerElements; raw: Record<keyof SkillPi
   return { els: raw as unknown as SkillPickerElements, raw };
 }
 
-function makeSkill(id: string, name: string, filePath: string): SkillItem {
+function makeSkill(id: string, name: string, filePath: string, source: SkillSource = 'workspace'): SkillItem {
   return {
     id,
     name,
     description: `Desc for ${name}`,
-    source: 'workspace',
+    source,
     skillFilePath: filePath,
     skillDir: filePath.replace(/\/SKILL\.md$/, ''),
   };
@@ -140,10 +141,10 @@ function makeListResult(skills: SkillItem[], workspacePath: string, prefs?: Part
     preferences,
     counts: {
       total: skills.length,
-      workspace: skills.length,
-      global: 0,
-      plugin: 0,
-      builtin: 0,
+      workspace: skills.filter(s => s.source === 'workspace').length,
+      global: skills.filter(s => s.source === 'global').length,
+      plugin: skills.filter(s => s.source === 'plugin').length,
+      builtin: skills.filter(s => s.source === 'builtin').length,
       pinned: preferences.pinnedIds.length,
     },
     workspacePath,
@@ -210,31 +211,22 @@ describe('SkillPicker UI controller review regression tests', () => {
     await ctrl.start();
     onResult(makeListResult([skillA, skillB], '/ws'));
 
-    // Select A (succeeds)
-    const rowA = raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:a')[0];
-    rowA.dispatch('click');
-    await Promise.resolve();
-    await Promise.resolve();
+    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:a')[0].dispatch('click');
+    await new Promise(r => setTimeout(r, 10));
 
-    // Select B with build failing
     failBuild = true;
-    const rowB = raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:b')[0];
-    rowB.dispatch('click');
-    await Promise.resolve();
-    await Promise.resolve();
+    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:b')[0].dispatch('click');
+    await new Promise(r => setTimeout(r, 10));
 
-    // Click send: must NOT send stale prompt:workspace:a!
     raw.sendBtn.dispatch('click');
     await new Promise(r => setTimeout(r, 10));
     expect(sentMessages).toEqual([]);
 
-    // Now let build succeed and hold send to verify sendBtn stays disabled during in-flight send
     failBuild = false;
     holdSend = true;
     raw.sendBtn.dispatch('click');
     await new Promise(r => setTimeout(r, 10));
     expect(raw.sendBtn.disabled).toBe(true);
-    // Re-rendering via trigger click must NOT re-enable sendBtn while sending
     raw.triggerBtn.dispatch('click');
     expect(raw.sendBtn.disabled).toBe(true);
     sendGate.resolve();
@@ -243,15 +235,16 @@ describe('SkillPicker UI controller review regression tests', () => {
     expect(raw.sendBtn.disabled).toBe(false);
   });
 
-  it('APP-02 & APP-03: clears selection & context on workspace switch and ignores stale manual refreshes', async () => {
+  it('APP-02 & APP-03: clears selection even for identical global skills across workspaces when onToolInput precedes onToolResult', async () => {
     installFakeDocument();
     const { els, raw } = createElements();
-    const wsASkill = makeSkill('workspace:shared', 'Shared', '/ws-a/SKILL.md');
-    const wsBSkill = makeSkill('workspace:shared', 'Shared', '/ws-b/SKILL.md');
+    // Same global skill ID and identical skillFilePath across both workspaces!
+    const globalSkill = makeSkill('global:common', 'Common', '/home/.gemini/config/skills/common/SKILL.md', 'global');
 
     const contextUpdates: string[] = [];
     const staleRefresh = deferred<ListSkillsResult>();
     let refreshCount = 0;
+    let onInput!: (a: Record<string, unknown>) => void;
     let onResult!: (r: ListSkillsResult) => void;
 
     const bridge: PickerHostBridge = {
@@ -261,7 +254,7 @@ describe('SkillPicker UI controller review regression tests', () => {
       async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
         if (name === 'app_list_skills') {
           refreshCount++;
-          if (refreshCount === 1) return makeListResult([wsASkill], '/ws-a') as T;
+          if (refreshCount === 1) return makeListResult([globalSkill], '/ws-a') as T;
           return (await staleRefresh.promise) as T;
         }
         if (name === 'app_build_context') {
@@ -279,7 +272,7 @@ describe('SkillPicker UI controller review regression tests', () => {
         contextUpdates.push(text);
       },
       async sendMessage() {},
-      onToolInput() {},
+      onToolInput(h) { onInput = h; },
       onToolResult(h) { onResult = h; },
       onToolError() {},
       onToolCancelled() {},
@@ -288,42 +281,44 @@ describe('SkillPicker UI controller review regression tests', () => {
     const ctrl = createSkillPickerController(bridge, els);
     await ctrl.start();
 
-    // Select skill in /ws-a
-    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:shared')[0].dispatch('click');
+    // Select global skill in /ws-a
+    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'global:common')[0].dispatch('click');
     await new Promise(r => setTimeout(r, 10));
     expect(contextUpdates.at(-1)).toBe('ctx:/ws-a');
 
-    // Start slow manual refresh in /ws-a, then receive host switch to /ws-b BEFORE refresh completes
+    // Start slow manual refresh in /ws-a, then host invokes open_skill_picker for /ws-b (onToolInput -> onToolResult)
     raw.refreshBtn.dispatch('click');
-    onResult(makeListResult([wsBSkill], '/ws-b'));
+    onInput({ workspacePath: '/ws-b' });
+    // Pending host call must NOT overwrite committed workspace yet, and refreshBtn must be disabled
+    expect(raw.refreshBtn.disabled).toBe(true);
+    onResult(makeListResult([globalSkill], '/ws-b'));
     await new Promise(r => setTimeout(r, 10));
 
-    // Selection must be cleared and host context cleared
+    // Even though global:common has the same path, switching /ws-a -> /ws-b MUST clear selection & context!
     expect(raw.selectedPills.children).toHaveLength(0);
     expect(contextUpdates.at(-1)).toBe('');
 
-    // Now resolve the stale /ws-a refresh — it must be ignored!
-    staleRefresh.resolve(makeListResult([wsASkill], '/ws-a'));
+    // Resolving stale /ws-a refresh must be ignored
+    staleRefresh.resolve(makeListResult([globalSkill], '/ws-a'));
     await new Promise(r => setTimeout(r, 10));
-    expect(raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:shared')).toHaveLength(1);
-    // Selecting now must build context for /ws-b, not /ws-a!
-    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:shared')[0].dispatch('click');
+    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'global:common')[0].dispatch('click');
     await new Promise(r => setTimeout(r, 10));
     expect(contextUpdates.at(-1)).toBe('ctx:/ws-b');
   });
 
-  it('APP-04: hydrates full list when open_skill_picker starts with a pre-filtered query so clearing search shows all skills', async () => {
+  it('APP-04: hydrates full list even when pre-filtered onToolResult arrives BEFORE connect() completes', async () => {
     installFakeDocument();
     const { els, raw } = createElements();
     const skillA = makeSkill('workspace:alpha', 'Alpha', '/ws/a/SKILL.md');
     const skillB = makeSkill('workspace:beta', 'Beta', '/ws/b/SKILL.md');
 
+    const connectGate = deferred<HostCapabilitiesSummary>();
     let onInput!: (a: Record<string, unknown>) => void;
     let onResult!: (r: ListSkillsResult) => void;
 
     const bridge: PickerHostBridge = {
-      async connect() {
-        return { serverTools: true, updateModelContext: true, message: true, isPreviewMode: false };
+      connect() {
+        return connectGate.promise;
       },
       async callTool<T>(name: string): Promise<T> {
         if (name === 'app_list_skills') return makeListResult([skillA, skillB], '/ws') as T;
@@ -338,28 +333,36 @@ describe('SkillPicker UI controller review regression tests', () => {
     };
 
     const ctrl = createSkillPickerController(bridge, els);
-    await ctrl.start();
+    const startPromise = ctrl.start();
+
+    // Deliver pre-filtered tool input & result BEFORE connect() resolves!
     onInput({ query: 'Alpha' });
     onResult(makeListResult([skillA], '/ws'));
+
+    // Now finish connect()
+    connectGate.resolve({ serverTools: true, updateModelContext: true, message: true, isPreviewMode: false });
+    await startPromise;
     await new Promise(r => setTimeout(r, 15));
 
-    // Only Alpha is visible while query is active
+    // Only Alpha is visible while query='Alpha' is still active
     expect(raw.skillList.findAll(n => n.getAttribute('data-skill-id') !== null)).toHaveLength(1);
 
-    // Clear search -> both Alpha and Beta must appear!
+    // Clearing search must immediately show BOTH Alpha and Beta!
     raw.searchClearBtn.dispatch('click');
     expect(raw.skillList.findAll(n => n.getAttribute('data-skill-id') !== null)).toHaveLength(2);
   });
 
-  it('APP-05: preserves pending pin saves across context syncs and rolls back on save error', async () => {
+  it('APP-05: rejects stale list preference snapshots and never persists an earlier failed pin in queued saves', async () => {
     installFakeDocument();
     const { els, raw } = createElements();
     const skillA = makeSkill('workspace:a', 'SkillA', '/ws/a/SKILL.md');
     const skillB = makeSkill('workspace:b', 'SkillB', '/ws/b/SKILL.md');
 
-    const pinAGate = deferred<PreferencesResult>();
+    const staleListGate = deferred<ListSkillsResult>();
+    const firstPinGate = deferred<PreferencesResult>();
     const savedPinPayloads: string[][] = [];
-    let shouldFailNextPin = false;
+    let listCallCount = 0;
+    let pinCallCount = 0;
     let onResult!: (r: ListSkillsResult) => void;
 
     const bridge: PickerHostBridge = {
@@ -367,23 +370,17 @@ describe('SkillPicker UI controller review regression tests', () => {
         return { serverTools: true, updateModelContext: true, message: true, isPreviewMode: false };
       },
       async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
-        if (name === 'app_list_skills') return makeListResult([skillA, skillB], '/ws') as T;
+        if (name === 'app_list_skills') {
+          listCallCount++;
+          if (listCallCount === 1) return makeListResult([skillA, skillB], '/ws') as T;
+          return (await staleListGate.promise) as T;
+        }
         if (name === 'app_save_preferences') {
-          if (shouldFailNextPin) throw new Error('Disk full');
+          pinCallCount++;
           const pins = [...(args.pinnedIds as string[])];
           savedPinPayloads.push(pins);
-          if (savedPinPayloads.length === 1) return (await pinAGate.promise) as T;
+          if (pinCallCount === 1) return (await firstPinGate.promise) as T;
           return { preferences: { pinnedIds: pins, recentIds: [], defaultFilter: 'all' } } as T;
-        }
-        if (name === 'app_build_context') {
-          // Return stale pinnedIds: [] from server while pin A is still saving
-          return {
-            selectedIds: args.selectedIds as string[],
-            missingIds: [],
-            contextText: 'ctx',
-            quickSendPrompt: 'go',
-            preferences: { pinnedIds: [], recentIds: args.selectedIds as string[], defaultFilter: 'all' },
-          } as T;
         }
         throw new Error(name);
       },
@@ -399,32 +396,25 @@ describe('SkillPicker UI controller review regression tests', () => {
     await ctrl.start();
     onResult(makeListResult([skillA, skillB], '/ws'));
 
-    // Click star on A (in-flight)
-    const starA = raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillA')[0];
-    starA.dispatch('click');
+    // Start a refresh (captures pre-mutation pref version), then pin A (fails) and queue pin B (succeeds)
+    raw.refreshBtn.dispatch('click');
+    raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillA')[0].dispatch('click');
+    raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillB')[0].dispatch('click');
 
-    // Trigger app_build_context which returns stale pinnedIds: []
-    raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:a')[0].dispatch('click');
-    await new Promise(r => setTimeout(r, 10));
+    // Reject pin A; queued pin B must compute against confirmedPinnedIds=[] and save ONLY ['workspace:b']!
+    firstPinGate.reject(new Error('Transient write error'));
+    await new Promise(r => setTimeout(r, 20));
+    expect(savedPinPayloads).toEqual([['workspace:a'], ['workspace:b']]);
+    expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '取消收藏 SkillB')).toHaveLength(1);
+    expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillA')).toHaveLength(1);
 
-    // Now click star on B while A is still pending
-    const starB = raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillB')[0];
-    starB.dispatch('click');
-
-    pinAGate.resolve({ preferences: { pinnedIds: ['workspace:a'], recentIds: [], defaultFilter: 'all' } });
-    await new Promise(r => setTimeout(r, 15));
-
-    // Second save must include BOTH B and A!
-    expect(savedPinPayloads[1]).toEqual(['workspace:b', 'workspace:a']);
-
-    // Now fail an unpin save -> UI must roll back to confirmed [B, A]
-    shouldFailNextPin = true;
-    raw.skillList.findAll(n => n.getAttribute('aria-label') === '取消收藏 SkillB')[0].dispatch('click');
+    // Now resolve the stale refresh carrying old pinnedIds: [] -> must NOT wipe confirmed SkillB pin!
+    staleListGate.resolve(makeListResult([skillA, skillB], '/ws', { pinnedIds: [] }));
     await new Promise(r => setTimeout(r, 15));
     expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '取消收藏 SkillB')).toHaveLength(1);
   });
 
-  it('APP-06, APP-07, APP-08: gates controls without serverTools, handles tool error/cancel, and isolates nested button keydown', async () => {
+  it('APP-06, APP-07, APP-08: gates controls without serverTools, isolates pending host call on error/cancel, and stops nested button keydown', async () => {
     installFakeDocument();
     const { els, raw } = createElements();
     const skillA = makeSkill('workspace:a', 'SkillA', '/ws/a/SKILL.md');
@@ -454,19 +444,19 @@ describe('SkillPicker UI controller review regression tests', () => {
     await ctrl.start();
     onResult(makeListResult([skillA], '/ws-good'));
 
-    // APP-06: Read-only mode disables refresh, send, detail, star, and row selection
     expect(raw.refreshBtn.disabled).toBe(true);
     expect(raw.sendBtn.disabled).toBe(true);
     expect(raw.sendBtn.hidden).toBe(true);
     raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:a')[0].dispatch('click');
     expect(toolCallCount).toBe(0);
 
-    // APP-07: Host error & cancel end syncing state and restore previous search/filter
+    // APP-07: Pending onToolInput does NOT overwrite committed search/skills; error & cancel preserve committed view
     onInput({ workspacePath: '/ws-bad', query: 'broken' });
     expect(raw.statusDot.getAttribute('data-state')).toBe('syncing');
+    expect(raw.searchInput.value).toBe('');
     onError('Access denied');
     expect(raw.statusDot.getAttribute('data-state')).toBe('error');
-    expect(raw.searchInput.value).toBe('');
+    expect(raw.skillList.findAll(n => n.getAttribute('data-skill-id') === 'workspace:a')).toHaveLength(1);
 
     onInput({ workspacePath: '/ws-cancelled', query: 'cancelme' });
     onCancel('User aborted');

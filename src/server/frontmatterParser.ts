@@ -46,7 +46,7 @@ function foldMultilineFlow(rawLines: string[], stripQuotes: 'single' | 'double' 
 
     if (!isFirst) {
       if (joinedFromEscapedNewline) {
-        // Escaped newline joins directly without adding a space or newline
+        // Escaped newline joins directly without inserting whitespace
       } else if (blankCount > 0) {
         result += '\n'.repeat(blankCount);
       } else if (!result.endsWith('\n')) {
@@ -144,40 +144,74 @@ function parseQuotedMultiline(
   }
 }
 
+function isPlainScalarAllowed(text: string): boolean {
+  if (!text) return false;
+  if (/^[#\[\]{},&*!?@%`\-]/.test(text) && (/^-(?:[ \t]|$)/.test(text) || !text.startsWith('-'))) {
+    return false;
+  }
+  if (/:([ \t]|$)/.test(text)) return false;
+  return true;
+}
+
 function parsePlainMultiline(
   firstValue: string,
   lines: string[],
   startIndex: number,
   margin: string,
 ): { parsed: string | undefined; endIndex: number } {
-  const firstClean = firstValue.replace(/[ \t]+#.*$/, '').trimEnd();
-  if (!firstClean) return { parsed: undefined, endIndex: startIndex };
-  if (/^[#\[\]{},&*!?@%`]/.test(firstClean) || /:([ \t]|$)/.test(firstClean)) {
+  let idx = startIndex;
+  let firstClean = firstValue.replace(/[ \t]+#.*$/, '').trimEnd();
+
+  // PARSE-01: Support plain scalars whose value starts on the next indented line(s)
+  if (!firstClean) {
+    let lookahead = idx + 1;
+    while (lookahead < lines.length && !lines[lookahead].trim()) lookahead++;
+    if (lookahead >= lines.length) return { parsed: undefined, endIndex: startIndex };
+    const candidateLine = lines[lookahead];
+    if (!candidateLine.startsWith(margin + ' ') && !candidateLine.startsWith(margin + '\t')) {
+      return { parsed: undefined, endIndex: startIndex };
+    }
+    const candidateClean = candidateLine.slice(margin.length).trim().replace(/[ \t]+#.*$/, '').trimEnd();
+    if (!candidateClean || /^\s*#/.test(candidateLine.slice(margin.length))) {
+      return { parsed: undefined, endIndex: startIndex };
+    }
+    // If next indented line starts a quoted scalar, delegate to quoted parser
+    if (/^['"]/.test(candidateClean)) {
+      return parseQuotedMultiline(candidateClean, lines, lookahead, margin);
+    }
+    if (!isPlainScalarAllowed(candidateClean)) {
+      return { parsed: undefined, endIndex: startIndex };
+    }
+    firstClean = candidateClean;
+    idx = lookahead;
+  } else if (!isPlainScalarAllowed(firstClean)) {
     return { parsed: undefined, endIndex: startIndex };
   }
 
   const collected: string[] = [firstClean];
-  let idx = startIndex;
   while (idx + 1 < lines.length) {
     const nextLine = lines[idx + 1];
     if (!nextLine.trim()) {
-      // Only consume blank lines if followed by a more-indented continuation line
       let lookahead = idx + 1;
       while (lookahead < lines.length && !lines[lookahead].trim()) lookahead++;
       if (
         lookahead < lines.length &&
         (lines[lookahead].startsWith(margin + ' ') || lines[lookahead].startsWith(margin + '\t'))
       ) {
-        collected.push('');
-        idx++;
-        continue;
+        const nextClean = lines[lookahead].slice(margin.length).trim().replace(/[ \t]+#.*$/, '').trimEnd();
+        if (nextClean && !/^\s*#/.test(lines[lookahead].slice(margin.length)) && isPlainScalarAllowed(nextClean)) {
+          collected.push('');
+          idx++;
+          continue;
+        }
       }
       break;
     }
     if (!nextLine.startsWith(margin + ' ') && !nextLine.startsWith(margin + '\t')) break;
-    const stripped = nextLine.slice(margin.length).replace(/[ \t]+#.*$/, '').trimEnd();
-    if (/^\s*#/.test(nextLine.slice(margin.length))) break;
-    if (/:([ \t]|$)/.test(stripped.trim())) break;
+    const rawIndented = nextLine.slice(margin.length);
+    if (/^\s*#/.test(rawIndented)) break;
+    const stripped = rawIndented.replace(/[ \t]+#.*$/, '').trimEnd();
+    if (!isPlainScalarAllowed(stripped.trim())) break;
     collected.push(stripped);
     idx++;
   }

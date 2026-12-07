@@ -59,12 +59,11 @@ export interface SkillPickerElements {
   sendBtn: HTMLButtonElement;
 }
 
-interface PendingHostCall {
-  previousWorkspacePath: string | null;
-  previousSearchQuery: string;
-  previousActiveFilter: FilterKey;
-  previousInitializedFilter: boolean;
+interface PendingHostInput {
+  query?: string;
+  source?: FilterKey;
   wasFilteredSubset: boolean;
+  startedAtPrefVersion: number;
 }
 
 interface SyncOutcome {
@@ -91,6 +90,7 @@ export function createSkillPickerController(
   let confirmedPinnedIds: string[] = [];
   let confirmedDefaultFilter: FilterKey = 'all';
 
+  // Committed view state (APP-02 & APP-07: never mutated by pending onToolInput until onToolResult commits!)
   let workspacePath: string | null = null;
   let activeFilter: FilterKey = 'all';
   let searchQuery = '';
@@ -100,14 +100,15 @@ export function createSkillPickerController(
   let initializedFilter = false;
   let isSending = false;
   let listIsPartialSubset = false;
-  let pendingHostCall: PendingHostCall | null = null;
+  let pendingHostInput: PendingHostInput | null = null;
   let activeRefreshId = 0;
 
-  // Monotonic versions & serialized preference save state
+  // Monotonic versions & serialized delta preference queues (APP-05)
   let listVersion = 0;
   let selectionVersion = 0;
   let contextSeq = 0;
   let detailSeq = 0;
+  let prefMutationVersion = 0;
   let pendingPinnedSaves = 0;
   let pendingFilterSaves = 0;
   let pinSaveChain: Promise<void> = Promise.resolve();
@@ -200,7 +201,8 @@ export function createSkillPickerController(
     els.countBadge.textContent = count > 0 ? `已选 ${count} 个` : `${skills.length} 个可用`;
     els.countBadge.setAttribute('data-active', String(count > 0));
 
-    els.refreshBtn.disabled = !canMutateViaServer() || activeRefreshId !== 0;
+    // APP-07: Prevent concurrent manual refresh while a host tool invocation is in flight
+    els.refreshBtn.disabled = !canMutateViaServer() || activeRefreshId !== 0 || pendingHostInput !== null;
 
     els.triggerBtn.setAttribute('aria-expanded', String(dropdownOpen));
     els.popover.hidden = !dropdownOpen;
@@ -318,8 +320,6 @@ export function createSkillPickerController(
         void toggleSkillSelection(skill.id);
       });
       row.addEventListener('keydown', (e) => {
-        // APP-08: Only toggle row selection when keyboard event originates on the row itself,
-        // never when bubbling from nested detail or star buttons.
         if (e.target !== row) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -410,16 +410,16 @@ export function createSkillPickerController(
     renderSkillList();
   }
 
-  function mergeIncomingPreferences(incoming: UserPreferences): void {
-    // APP-05: Preserve in-flight local edits to pinnedIds / defaultFilter
-    const nextPinned = pendingPinnedSaves > 0 ? preferences.pinnedIds : [...incoming.pinnedIds];
-    const nextFilter = pendingFilterSaves > 0 ? preferences.defaultFilter : incoming.defaultFilter;
-    if (pendingPinnedSaves === 0) {
-      confirmedPinnedIds = [...incoming.pinnedIds];
-    }
-    if (pendingFilterSaves === 0) {
-      confirmedDefaultFilter = incoming.defaultFilter;
-    }
+  function mergeIncomingPreferences(incoming: UserPreferences, snapshotPrefVersion: number): void {
+    // APP-05: Reject stale list preference snapshots generated before a newer local pin/filter mutation
+    const acceptPinned = pendingPinnedSaves === 0 && snapshotPrefVersion === prefMutationVersion;
+    const acceptFilter = pendingFilterSaves === 0 && snapshotPrefVersion === prefMutationVersion;
+
+    const nextPinned = acceptPinned ? [...incoming.pinnedIds] : preferences.pinnedIds;
+    const nextFilter = acceptFilter ? incoming.defaultFilter : preferences.defaultFilter;
+    if (acceptPinned) confirmedPinnedIds = [...incoming.pinnedIds];
+    if (acceptFilter) confirmedDefaultFilter = incoming.defaultFilter;
+
     preferences = {
       pinnedIds: nextPinned,
       recentIds: [...incoming.recentIds],
@@ -429,7 +429,13 @@ export function createSkillPickerController(
 
   function applyListResult(
     result: ListSkillsResult,
-    options: { fromHostResult?: boolean; preserveFilter?: boolean } = {},
+    options: {
+      fromHostResult?: boolean;
+      preserveFilter?: boolean;
+      snapshotPrefVersion: number;
+      incomingQuery?: string;
+      incomingSource?: FilterKey;
+    },
   ): void {
     const previousWorkspace = workspacePath;
     const nextWorkspace = result.workspacePath !== undefined ? result.workspacePath : workspacePath;
@@ -437,14 +443,21 @@ export function createSkillPickerController(
 
     skills = result.skills;
     workspacePath = nextWorkspace;
-    mergeIncomingPreferences(result.preferences);
+    mergeIncomingPreferences(result.preferences, options.snapshotPrefVersion);
 
-    if (!initializedFilter && !options.preserveFilter) {
+    if (options.incomingQuery !== undefined) {
+      searchQuery = options.incomingQuery;
+      els.searchInput.value = searchQuery;
+    }
+    if (options.incomingSource !== undefined) {
+      activeFilter = options.incomingSource;
+      initializedFilter = true;
+    } else if (!initializedFilter && !options.preserveFilter) {
       activeFilter = preferences.defaultFilter ?? 'all';
       initializedFilter = true;
     }
 
-    // APP-02: Bind selection to workspace AND canonical file identity
+    // APP-02: Atomically clear/prune selections on workspace switch or canonical file path change
     let selectionInvalidated = false;
     if (workspaceChanged) {
       if (selectedIds.length > 0) {
@@ -452,7 +465,6 @@ export function createSkillPickerController(
         selectedFileMap.clear();
         selectionInvalidated = true;
       }
-      // Close stale detail drawer and invalidate any in-flight detail requests
       detailSeq++;
       els.detailDrawer.hidden = true;
     } else if (selectedIds.length > 0) {
@@ -495,17 +507,25 @@ export function createSkillPickerController(
       setStatus('idle', '未挂载 Skill（勾选后自动挂入下一条消息）');
     }
 
-    // APP-04: If host invoked open_skill_picker with initial query/source, server returned a filtered subset.
-    // Hydrate the full unfiltered skill list in the background while keeping local filter/search active!
     if (options.fromHostResult && listIsPartialSubset && canMutateViaServer()) {
       void refreshSkills({ preserveFilter: true, silent: true });
     }
   }
 
-  async function persistPinnedIds(targetPinned: string[]): Promise<void> {
+  /**
+   * APP-05: Queue delta pin/unpin operations and always compute the next pinnedIds
+   * from `confirmedPinnedIds` inside the serialized queue so a failed earlier toggle
+   * is NEVER accidentally persisted by a subsequent queued toggle.
+   */
+  async function enqueuePinDelta(id: string, action: 'pin' | 'unpin'): Promise<void> {
     if (!canMutateViaServer()) return;
+    prefMutationVersion++;
     pendingPinnedSaves++;
+
     const run = pinSaveChain.then(async () => {
+      const targetPinned = action === 'pin'
+        ? [id, ...confirmedPinnedIds.filter(x => x !== id)]
+        : confirmedPinnedIds.filter(x => x !== id);
       try {
         const res = await bridge.callTool<PreferencesResult>('app_save_preferences', {
           pinnedIds: targetPinned,
@@ -514,7 +534,7 @@ export function createSkillPickerController(
         if (pendingPinnedSaves === 1) {
           preferences = {
             ...preferences,
-            pinnedIds: [...res.preferences.pinnedIds],
+            pinnedIds: [...confirmedPinnedIds],
           };
           renderFilters();
           renderSkillList();
@@ -522,7 +542,6 @@ export function createSkillPickerController(
       } catch (err) {
         showBanner(`保存收藏失败：${err instanceof Error ? err.message : String(err)}`, 'error');
         if (pendingPinnedSaves === 1) {
-          // Roll back optimistic state to last server-confirmed pinnedIds
           preferences = {
             ...preferences,
             pinnedIds: [...confirmedPinnedIds],
@@ -540,6 +559,7 @@ export function createSkillPickerController(
 
   async function persistDefaultFilter(filter: FilterKey): Promise<void> {
     if (!canMutateViaServer()) return;
+    prefMutationVersion++;
     pendingFilterSaves++;
     const run = filterSaveChain.then(async () => {
       try {
@@ -550,7 +570,7 @@ export function createSkillPickerController(
         if (pendingFilterSaves === 1) {
           preferences = {
             ...preferences,
-            defaultFilter: res.preferences.defaultFilter,
+            defaultFilter: confirmedDefaultFilter,
           };
         }
       } catch (err) {
@@ -572,13 +592,14 @@ export function createSkillPickerController(
   async function togglePin(id: string): Promise<void> {
     if (!canMutateViaServer()) return;
     const exists = preferences.pinnedIds.includes(id);
-    const nextPinned = exists
+    const action: 'pin' | 'unpin' = exists ? 'unpin' : 'pin';
+    const optimisticPinned = exists
       ? preferences.pinnedIds.filter(x => x !== id)
       : [id, ...preferences.pinnedIds];
-    preferences = { ...preferences, pinnedIds: nextPinned };
+    preferences = { ...preferences, pinnedIds: optimisticPinned };
     renderFilters();
     renderSkillList();
-    await persistPinnedIds(nextPinned);
+    await enqueuePinDelta(id, action);
   }
 
   async function syncModelContext(expectedVersion = selectionVersion): Promise<SyncOutcome | null> {
@@ -620,7 +641,6 @@ export function createSkillPickerController(
         return null;
       }
 
-      // APP-05: Only merge recentIds from app_build_context; never clobber pinnedIds/defaultFilter!
       preferences = {
         ...preferences,
         recentIds: [...built.preferences.recentIds],
@@ -696,9 +716,10 @@ export function createSkillPickerController(
   async function refreshSkills(
     options: { preserveFilter?: boolean; silent?: boolean } = {},
   ): Promise<void> {
-    if (!canMutateViaServer()) return;
+    if (!canMutateViaServer() || pendingHostInput !== null) return;
     const myVersion = ++listVersion;
     const myRefreshId = myVersion;
+    const startPrefVersion = prefMutationVersion;
     const targetWorkspace = workspacePath;
 
     if (!options.silent) {
@@ -711,10 +732,12 @@ export function createSkillPickerController(
       const args: Record<string, unknown> = {};
       if (targetWorkspace) args.workspacePath = targetWorkspace;
       const res = await bridge.callTool<ListSkillsResult>('app_list_skills', args);
-      // APP-03: Discard result if a newer host call or newer refresh superseded this one
       if (myVersion !== listVersion) return;
       listIsPartialSubset = false;
-      applyListResult(res, { preserveFilter: options.preserveFilter });
+      applyListResult(res, {
+        preserveFilter: options.preserveFilter,
+        snapshotPrefVersion: startPrefVersion,
+      });
     } catch (err) {
       if (myVersion === listVersion && !options.silent) {
         showBanner(`刷新 Skills 失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -723,13 +746,12 @@ export function createSkillPickerController(
       if (!options.silent && activeRefreshId === myRefreshId) {
         activeRefreshId = 0;
         els.refreshBtn.textContent = '↻ 刷新';
-        els.refreshBtn.disabled = !canMutateViaServer();
+        els.refreshBtn.disabled = !canMutateViaServer() || pendingHostInput !== null;
       }
     }
   }
 
   async function handleQuickSend(): Promise<void> {
-    // APP-01: Bind quick send strictly to current workspace & selectionVersion; never fall back to cached prompts.
     if (isSending || selectedIds.length === 0 || !capabilities.serverTools || !capabilities.message) {
       return;
     }
@@ -765,20 +787,6 @@ export function createSkillPickerController(
       renderHeaderAndTrigger();
       renderSelectedPills();
     }
-  }
-
-  function restorePendingHostCall(reasonText: string, tone: 'info' | 'error'): void {
-    if (pendingHostCall) {
-      workspacePath = pendingHostCall.previousWorkspacePath;
-      searchQuery = pendingHostCall.previousSearchQuery;
-      els.searchInput.value = searchQuery;
-      activeFilter = pendingHostCall.previousActiveFilter;
-      initializedFilter = pendingHostCall.previousInitializedFilter;
-      pendingHostCall = null;
-    }
-    renderAll();
-    setStatus(tone === 'error' ? 'error' : 'idle', reasonText);
-    showBanner(reasonText, tone);
   }
 
   // Wire UI events
@@ -846,66 +854,64 @@ export function createSkillPickerController(
   });
 
   bridge.onToolInput((args) => {
-    // APP-03 & APP-07: Invalidate any in-flight manual refresh and snapshot previous good view
+    // APP-02, APP-03, APP-07: Isolate pending host input from committed state until onToolResult commits
     listVersion++;
     activeRefreshId = 0;
     els.refreshBtn.textContent = '↻ 刷新';
 
-    const hasQuery = typeof args.query === 'string' && args.query.trim().length > 0;
-    const hasSource = typeof args.source === 'string' && args.source !== 'all';
+    const query = typeof args.query === 'string' ? args.query : undefined;
+    const source = typeof args.source === 'string' ? (args.source as FilterKey) : undefined;
+    const wasFilteredSubset = Boolean((query && query.trim().length > 0) || (source && source !== 'all'));
 
-    if (!pendingHostCall) {
-      pendingHostCall = {
-        previousWorkspacePath: workspacePath,
-        previousSearchQuery: searchQuery,
-        previousActiveFilter: activeFilter,
-        previousInitializedFilter: initializedFilter,
-        wasFilteredSubset: hasQuery || hasSource,
-      };
-    } else {
-      pendingHostCall.wasFilteredSubset = hasQuery || hasSource;
-    }
-
-    if (typeof args.workspacePath === 'string' && args.workspacePath) {
-      workspacePath = args.workspacePath;
-    }
-    if (typeof args.query === 'string') {
-      searchQuery = args.query;
-      els.searchInput.value = args.query;
-    }
-    if (typeof args.source === 'string') {
-      activeFilter = args.source as FilterKey;
-      initializedFilter = true;
-    }
+    pendingHostInput = {
+      query,
+      source,
+      wasFilteredSubset,
+      startedAtPrefVersion: prefMutationVersion,
+    };
     renderHeaderAndTrigger();
     setStatus('syncing', '正在扫描本地 Skills...');
   });
 
   bridge.onToolResult((result) => {
-    // APP-03: Invalidate any older in-flight manual refresh
     listVersion++;
     activeRefreshId = 0;
     els.refreshBtn.textContent = '↻ 刷新';
 
-    const wasFilteredSubset = pendingHostCall?.wasFilteredSubset ?? false;
-    pendingHostCall = null;
+    const pending = pendingHostInput;
+    pendingHostInput = null;
+    const wasFilteredSubset = pending?.wasFilteredSubset ?? false;
     listIsPartialSubset = wasFilteredSubset;
-    applyListResult(result, { fromHostResult: true, preserveFilter: wasFilteredSubset });
+
+    applyListResult(result, {
+      fromHostResult: true,
+      preserveFilter: wasFilteredSubset,
+      snapshotPrefVersion: pending?.startedAtPrefVersion ?? prefMutationVersion,
+      incomingQuery: pending?.query,
+      incomingSource: pending?.source,
+    });
   });
 
   bridge.onToolError((message) => {
     listVersion++;
     activeRefreshId = 0;
+    pendingHostInput = null;
     els.refreshBtn.textContent = '↻ 刷新';
-    restorePendingHostCall(`加载 Skills 失败：${message}`, 'error');
+    renderAll();
+    const text = `加载 Skills 失败：${message}`;
+    setStatus('error', text);
+    showBanner(text, 'error');
   });
 
   bridge.onToolCancelled((reason) => {
     listVersion++;
     activeRefreshId = 0;
+    pendingHostInput = null;
     els.refreshBtn.textContent = '↻ 刷新';
+    renderAll();
     const text = reason ? `扫描已取消：${reason}` : '本次 Skill 扫描已取消';
-    restorePendingHostCall(text, 'info');
+    setStatus('idle', text);
+    showBanner(text, 'info');
   });
 
   if (bridge.onPreviewUpdate) {
@@ -925,8 +931,13 @@ export function createSkillPickerController(
           showBanner('只读模式：当前宿主未提供 serverTools 能力，仅支持浏览列表。', 'info');
         }
         renderAll();
-        if (skills.length === 0 && capabilities.serverTools && !capabilities.isPreviewMode) {
-          await refreshSkills();
+        // APP-04: Also hydrate full list if a pre-filtered result arrived BEFORE connect() resolved
+        if (capabilities.serverTools && !capabilities.isPreviewMode) {
+          if (skills.length === 0) {
+            await refreshSkills();
+          } else if (listIsPartialSubset) {
+            await refreshSkills({ preserveFilter: true, silent: true });
+          }
         }
       } catch (err) {
         setStatus('error', '宿主连接失败');

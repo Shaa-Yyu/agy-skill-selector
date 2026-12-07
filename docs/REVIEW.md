@@ -40,3 +40,39 @@
 | STATE-01 | Medium | `src/server/preferencesStore.ts:63` | `pending` 只串行化单个 `PreferencesStore` 实例的写入。多个进程共享同一数据目录时，可以各自读取同一旧快照并独立替换文件。 | 即使每次重命名都是原子的，两个独立字段更新也可能互相覆盖。共享插件数据目录的会话、App 与 CLI 都可能遇到。 | 用跨进程事务或互斥保护完整的读取、更新和替换过程，并处理失败恢复。 | 现有并发用例第 35 至 46 行只使用同一实例。增加共享临时数据目录的双进程用例，并发更新不同字段后断言两者都保留。 | Fixed |
 | APP-08 | Low | `src/app/ui.ts:270` | 行级键盘处理器会接收内嵌详情和收藏按钮的冒泡事件。它对 Enter 和空格调用 `preventDefault()`，随后切换整行的勾选。 | 键盘用户尝试查看详情或收藏时，可能意外改变 Skill 的挂载状态。 | 仅当行本身触发键盘事件时切换勾选，保留内嵌按钮的原生键盘操作。 | 静态确认行级键盘处理器不检查事件目标，而内嵌按钮只阻止 `click` 冒泡。修复后验证键盘操作不会改变选择或上下文。 | Fixed |
 | PARSE-01 | Low | `src/server/frontmatterParser.ts:97` | 带引号的 YAML 字符串只在首行解析。合法的跨行引号字段会被丢弃，跨行普通标量也只保留首行。 | 有效 Skill 可以丢失描述或显示回退名称，导致按完整名称或描述搜索时漏项。 | 按 YAML 规则读取这些标量，保留现有错误降级和正文提取行为，并对元数据输入设限。 | 对现有构建运行内存解析，合法跨行双引号描述被省略。增加 LF 和 CRLF 的跨行单引号、双引号及普通标量用例。 | Fixed |
+
+## 阶段 6 修复核验（Round 1）
+- **Run ID**: `agy-skill-selector-20261207135050-10f59d`
+- **Branch / HEAD**: `dual-ai/skill-selector-v1` @ `0bb6ff5357a906a5d9ad443862e18e22d61a3f25`
+- **Codex Model**: `gpt-6.2-sol`
+- **Codex Session ID**: `01a250f4-9ed0-7e20-9fd7-26faecc124ed`
+- **Verification Verdict**: `fail`
+- **Resolved IDs**: `APP-01`, `APP-03`, `APP-06`, `APP-08`, `PKG-01`
+- **Remaining Open (incl. Regressions)**: Critical=0, High=1, Medium=11, Low=1
+- **Verified At**: 2026-12-07T14:44:35.641Z
+已对照 87ebeb0 增量核验 0bb6ff5。17 项原问题中确认关闭 5 项，12 项仍有缺口，另发现 1 项测试回归。现有插件包通过 Windows stdio 握手和资源读取，服务端包与内存重新打包结果逐字节一致。工作树核验前后均干净。
+**核验说明**：独立执行 npm.cmd run typecheck，退出码 0。按源码展开参数化用例，共 8 个测试文件、38 项，未发现 skip、only 或 todo 标记。Vitest 缓存中 8 个文件均记录为未失败，交接记录含一次测试失败和随后一次退出码 0。缓存未记录逐用例结果或提交哈希。完整测试、磁盘构建和安装会写入文件，本轮遵守只读约束，未重跑这些命令。服务端内存打包结果与现有包一致，外部导入仅为 Node 内置模块。包内 HTML 为 305,942 字节，与现有 Vite 输出一致，未发现带 src 或 href 的外部脚本或样式标签。通过现有包实测 Windows stdio 握手、空参数调用、资源读取及工具元数据。Antigravity 桌面宿主与 POSIX 安装未实测。
+
+### 未关闭问题
+
+| ID | Severity | File | Problem | Impact | Suggestion | Verification | Status |
+|---|---|---|---|---|---|---|---|
+| SEC-01 | High | `src/server/skillScanner.ts:128` | 文件读取已绑定到同一句柄，但预期文件身份仍来自通过可变中间目录解析的 lstat。打开后的 realpath 只比较路径字符串，无法证明句柄属于受信任根。 | 中间目录在扫描期间发生变化时，越界读取风险仍未关闭。 | 使用可绑定可信目录与已打开文件句柄的打开方式，无法确认归属时拒绝读取。 | 静态核对第 119 至 149 行。现有链接测试覆盖静态路径，未覆盖查验期间的中间目录变化。 | Fixed |
+| APP-02 | Medium | `src/app/ui.ts:434` | 宿主输入先覆盖 workspacePath，结果处理再用这个已覆盖的值判断工作区是否变化。全局 Skill 的 ID 和路径可以在两个工作区中完全相同。 | 工作区已切换时，旧选择和宿主挂载仍可保留。宿主结果抵达前，界面也可用新工作区处理旧列表中的选择。 | 保留最近一次成功提交的工作区，通过结果原子切换工作区和列表，并据此失效选择及上下文请求。 | 静态跟踪 onToolInput、onToolResult 和 applyListResult。现有工作区测试将 onToolInput 设为空操作，且两个同名 Skill 的路径不同。 | Fixed |
+| APP-04 | Medium | `src/app/ui.ts:928` | 如果带筛选的非空结果在 connect 完成前抵达，结果处理因能力尚未初始化而跳过全量加载，连接完成后也只在列表为空时主动加载。 | 侧栏可继续用子集做本地搜索和来源计数，直到用户额外触发刷新。 | 连接完成后检查 listIsPartialSubset 并补发全量请求，同时保留初始筛选。 | 桥接在 await app.connect() 前注册结果处理器。控制器只在连接返回后设置能力，现有筛选用例覆盖连接完成后收到结果的路径。 | Fixed |
+| APP-05 | Medium | `src/app/ui.ts:413` | 收藏保存确认后，较早生成的列表快照仍可覆盖 pinnedIds 和 confirmedPinnedIds。失败的收藏操作也可能留在后续已排队的整份收藏快照中。 | 已保存的收藏可从界面消失，并在下一次保存时被持久删除。已经报告失败的收藏也可能随后被写入。 | 按偏好版本拒绝旧快照，并在最新确认状态上逐个应用排队的收藏变更。 | 静态核对 mergeIncomingPreferences 和 persistPinnedIds。挂起列表响应直到收藏保存返回时，pendingPinnedSaves 已归零，旧快照会被接受。 | Fixed |
+| APP-07 | Medium | `src/app/ui.ts:770` | 错误与取消已转发，但恢复逻辑只回滚工作区和筛选。宿主调用进行中仍可刷新，刷新可以先提交新列表。 | 调用失败或取消后，恢复的旧工作区可能配上新工作区的列表、偏好或已变化的选择。 | 把待处理的宿主输入与已提交视图隔离，并使失败和取消恢复同一份已提交状态。 | 静态跟踪宿主输入、随后启动并完成的手动刷新、最后抵达的错误或取消通知。恢复逻辑没有恢复 skills 或 selection。 | Fixed |
+| MCP-01 | Medium | `src/server/mcpServer.ts:198` | 已提供有界文本摘要和文本模式提示，但 UI 元数据始终注册，客户端能力只改变摘要措辞。 | 原问题要求的能力协商仍未完成，纯文本客户端的工具列表仍带有打开面板的元数据。 | 保留 UI 客户端所需的 aux_pane 声明，并使工具列表按已协商的能力呈现 UI 元数据。 | 使用未声明 UI 扩展的真实 stdio 客户端调用 tools/list 和空参数 open_skill_picker。返回文本模式摘要，同时仍公布 resourceUri 和 aux_pane。 | Fixed |
+| PKG-02 | Medium | `scripts/install-plugin.mjs:90` | 安装只检查 MCP 配置中是否有服务器条目。预检按硬编码路径导入模块，未使用配置的参数启动 MCP，也未验证插件清单能解析。 | 包含错误启动参数或无效清单的包仍可通过预检并替换可用安装。 | 校验清单及启动配置，再按实际安装配置启动暂存副本并完成 stdio 握手，成功后才替换。 | 静态核对 verifyStagedServer 与目录替换顺序。现有测试通过钩子主动抛错验证暂存失败，未验证错误启动参数或清单。 | Fixed |
+| PKG-03 | Medium | `scripts/build-plugin.mjs:86` | 复制树已拒绝链接，但编译后的服务端入口及其本地模块交由 esbuild 读取，未应用同样的路径约束。 | 构建输入中的链接仍可能把预期构建目录外的内容打入发布包。 | 对服务端入口和本地模块解析施加统一的链接及真实路径校验，同时明确允许的依赖目录。 | 构建对 compiledServerEntry 仅执行 existsSync，随后直接交给 esbuild。现有 junction 用例只调用 copyTreeNoSymlinks。 | Fixed |
+| SEC-02 | Medium | `src/server/skillScanner.ts:251` | MCP 层校验请求目录在允许根内，但扫描向上走到 Git 标记时未约束在相同授权根内。 | 仅授权仓库子目录时，工作区扫描仍可枚举其上级目录中的 Skill，详情和上下文也复用该范围。 | 将实际匹配的授权根传入扫描器，并在该边界内执行工作区向上发现。 | 静态跟踪 resolveAuthorizedWorkspace、scan 和 workspaceBases。后者以 Git 标记为停止条件，未收到授权根。 | Fixed |
+| SEC-03 | Medium | `src/server/skillScanner.ts:292` | 单文件读取已限额，但扫描上限按最终保留的条目计数，重复或被跳过的候选仍可持续消耗读取预算。列表响应只裁剪 skills，warnings 和 preferences 仍可让结果超出预算。 | 大量候选仍可拖慢扫描，完整 MCP 结果也仍可能超过宿主的 1 MiB 限制。 | 为访问候选数和总读取字节设置独立预算，并按完整序列化响应限制偏好、警告和列表。 | 静态核对扫描循环和 enforcePayloadBudget。现有扫描上限用例覆盖成功保留的条目数。 | Fixed |
+| STATE-01 | Medium | `src/server/preferencesStore.ts:96` | 正常写入已由跨进程锁串行化，但恢复逻辑仅按 mtime 删除锁。仍持有锁的慢进程可能被判过期，多个恢复者也可能分别删除原锁和后来获取的新锁。 | 慢写入或并发恢复时，多个进程仍可能同时进入读改写，导致独立字段更新丢失。 | 采用可确认所有者已退出且能安全接管的锁协议，或使用操作系统锁及事务存储。 | 静态核对 stat、rm 和锁持有者后续执行 atomicReplace 的路径。双进程用例覆盖正常争用，未覆盖过期接管。 | Fixed |
+| PARSE-01 | Low | `src/server/frontmatterParser.ts:154` | 普通标量支持从键所在行开始折叠，但值从下一缩进行开始时会提前返回。 | 合法 Skill 元数据仍可能丢失描述，影响展示和搜索。 | 支持从首个缩进值行读取普通标量，并为 LF 和 CRLF 补充相应用例。 | 在内存中执行当前 TypeScript 源码。同一行开始的普通标量及跨行单双引号均返回 First second，值从下一缩进行开始时只返回正文。 | Fixed |
+
+### 新增回归问题
+
+| ID | Severity | File | Problem | Impact | Suggestion | Verification | Status |
+|---|---|---|---|---|---|---|---|
+| TEST-01 | Medium | `tests/server/packaging.test.ts:15` | 新增打包用例直接依赖仓库已有的 dist/server 和 dist/app，双进程偏好测试也直接导入 dist 中的 JavaScript。npm test 只执行 vitest run。 | 干净检出安装依赖后直接执行 npm test 会因缺少构建产物而失败。有旧产物时，部分测试还可能验证旧代码。 | 让测试从当前源码在隔离临时目录构建所需入口，或在测试命令中显式准备并使用本次构建的产物。 | 静态核对 package.json、buildPluginBundle 的输入存在性检查，以及 tests/server/preferencesStore.test.ts 第 68 行。只读核验未移除现有产物。 | Fixed |
+
