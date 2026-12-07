@@ -27,7 +27,15 @@ export interface PickerHostBridge {
   sendMessage(text: string): Promise<void>;
   onToolInput(handler: (args: Record<string, unknown>) => void): void;
   onToolResult(handler: (result: ListSkillsResult) => void): void;
+  onToolError(handler: (message: string) => void): void;
+  onToolCancelled(handler: (reason?: string) => void): void;
   onPreviewUpdate?(handler: (info: { contextText: string; lastSentMessage: string }) => void): void;
+}
+
+function extractErrorText(raw: {
+  content?: Array<{ type: string; text?: string }>;
+}): string {
+  return raw.content?.find(c => c.type === 'text' && c.text)?.text ?? 'Tool call failed';
 }
 
 function extractStructuredResult<T>(raw: {
@@ -36,8 +44,7 @@ function extractStructuredResult<T>(raw: {
   content?: Array<{ type: string; text?: string }>;
 }): T {
   if (raw.isError) {
-    const msg = raw.content?.find(c => c.type === 'text' && c.text)?.text ?? 'Tool call failed';
-    throw new Error(msg);
+    throw new Error(extractErrorText(raw));
   }
   if (raw.structuredContent && typeof raw.structuredContent === 'object') {
     return raw.structuredContent as T;
@@ -59,6 +66,8 @@ export function createMcpAppBridge(): PickerHostBridge {
   const app = new App({ name: 'agy-skill-selector', version: '1.0.0' }, {});
   let inputHandler: ((args: Record<string, unknown>) => void) | null = null;
   let resultHandler: ((result: ListSkillsResult) => void) | null = null;
+  let errorHandler: ((message: string) => void) | null = null;
+  let cancelledHandler: ((reason?: string) => void) | null = null;
   let caps: HostCapabilitiesSummary = {
     serverTools: false,
     updateModelContext: false,
@@ -85,6 +94,12 @@ export function createMcpAppBridge(): PickerHostBridge {
     onToolResult(handler) {
       resultHandler = handler;
     },
+    onToolError(handler) {
+      errorHandler = handler;
+    },
+    onToolCancelled(handler) {
+      cancelledHandler = handler;
+    },
     async connect(): Promise<HostCapabilitiesSummary> {
       // Register all lifecycle handlers BEFORE connect() so no notification is missed.
       app.ontoolinput = ({ arguments: args }) => {
@@ -94,11 +109,21 @@ export function createMcpAppBridge(): PickerHostBridge {
       };
 
       app.ontoolresult = (result) => {
-        if (!resultHandler || result.isError) return;
+        if (result.isError) {
+          errorHandler?.(extractErrorText(result));
+          return;
+        }
         const candidate = result.structuredContent;
         if (isListSkillsResult(candidate)) {
-          resultHandler(candidate);
+          resultHandler?.(candidate);
+        } else {
+          errorHandler?.('Received unexpected tool result payload.');
         }
+      };
+
+      app.ontoolcancelled = (params) => {
+        const reason = typeof params?.reason === 'string' ? params.reason : undefined;
+        cancelledHandler?.(reason);
       };
 
       app.onhostcontextchanged = (ctx) => {
@@ -236,6 +261,12 @@ export function createPreviewBridge(): PickerHostBridge {
     },
     onToolResult(handler) {
       resultHandler = handler;
+    },
+    onToolError() {
+      // no-op in preview mode
+    },
+    onToolCancelled() {
+      // no-op in preview mode
     },
     onPreviewUpdate(handler) {
       previewHandler = handler;

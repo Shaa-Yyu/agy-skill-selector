@@ -20,6 +20,55 @@ it.each(['\n', '\r\n'])('reads plain and quoted values with line separator %j', 
   expect(parseFrontmatter('---\nname: name#key # comment: with punctuation\n---').name).toBe('name#key');
 });
 
+it.each(['\n', '\r\n'])('parses multiline quoted and plain YAML scalars with %j', newline => {
+  const doubleQuoted = [
+    '---',
+    'name: "Multi-line',
+    '  Name"',
+    'description: "First line',
+    '  second line\\',
+    '  joined"',
+    '---',
+    'Body',
+  ].join(newline);
+  expect(parseFrontmatter(doubleQuoted)).toEqual({
+    name: 'Multi-line Name',
+    description: 'First line second linejoined',
+    body: 'Body',
+  });
+
+  const singleQuoted = [
+    '---',
+    "name: 'Single''s",
+    "  Line'",
+    "description: 'Line one",
+    '',
+    "  Line two'",
+    '---',
+    'Body',
+  ].join(newline);
+  expect(parseFrontmatter(singleQuoted)).toEqual({
+    name: "Single's Line",
+    description: 'Line one\nLine two',
+    body: 'Body',
+  });
+
+  const plainMultiline = [
+    '---',
+    'name: Plain',
+    '  Skill',
+    'description: First plain line',
+    '  second plain line',
+    '---',
+    'Body',
+  ].join(newline);
+  expect(parseFrontmatter(plainMultiline)).toEqual({
+    name: 'Plain Skill',
+    description: 'First plain line second plain line',
+    body: 'Body',
+  });
+});
+
 it.each([
   ['>', 'First second\nThird\n'],
   ['>-', 'First second\nThird'],

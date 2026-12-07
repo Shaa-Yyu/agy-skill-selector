@@ -23,19 +23,39 @@ export function parseCliArgs(
     options: {
       'data-dir': { type: 'string' },
       workspace: { type: 'string' },
+      'allowed-workspace': { type: 'string', multiple: true },
       'app-html': { type: 'string' },
     },
   });
   for (const [flag, value] of Object.entries(values)) {
-    if (value === '') throw new Error(`--${flag} requires a non-empty path.`);
+    if (typeof value === 'string' && value === '') {
+      throw new Error(`--${flag} requires a non-empty path.`);
+    }
+    if (Array.isArray(value) && value.some(v => v === '')) {
+      throw new Error(`--${flag} requires non-empty paths.`);
+    }
   }
 
   const appLocation = import.meta.url.endsWith('.ts') ? '../../dist/app/index.html' : '../../app/index.html';
   const appHtmlPath = values['app-html'] ?? (env.SKILL_SELECTOR_APP_HTML || undefined)
     ?? fileURLToPath(new URL(appLocation, import.meta.url));
+  const workspacePath = path.resolve(cwd, values.workspace ?? '.');
+
+  const envAllowed = (env.SKILL_SELECTOR_ALLOWED_WORKSPACES ?? '')
+    .split(path.delimiter)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const cliAllowed = values['allowed-workspace'] ?? [];
+  const allowedWorkspaceRoots = [
+    workspacePath,
+    ...cliAllowed.map(p => path.resolve(cwd, p)),
+    ...envAllowed.map(p => path.resolve(cwd, p)),
+  ];
+
   return {
     dataDir: path.resolve(cwd, values['data-dir'] ?? path.join(homedir(), '.gemini', 'config', 'skill-selector')),
-    workspacePath: path.resolve(cwd, values.workspace ?? '.'),
+    workspacePath,
+    allowedWorkspaceRoots: [...new Set(allowedWorkspaceRoots)],
     appHtmlPath: path.resolve(cwd, appHtmlPath),
   };
 }

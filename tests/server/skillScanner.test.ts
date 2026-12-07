@@ -1,7 +1,7 @@
 import { mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { scanSkills } from '../../src/server/skillScanner.js';
+import { MAX_METADATA_READ_BYTES, readSkillDetail, scanSkills } from '../../src/server/skillScanner.js';
 import { useTempDirectory, writeSkill } from './fixture.js';
 
 const temp = useTempDirectory();
@@ -78,4 +78,30 @@ it('keeps a non-git workspace local and reports missing explicit workspaces', as
   const invalid = await scanSkills({ workspacePath: path.join(workspacePath, 'missing'), homeDir });
   expect(invalid).toMatchObject({ skills: [], workspacePath: null });
   expect(invalid.warnings).toHaveLength(1);
+});
+
+it('bounds file reads during listing, caps large scans, and loads details safely on demand', async () => {
+  const workspacePath = path.join(temp(), 'bounded-ws');
+  const homeDir = path.join(temp(), 'empty-home');
+  const skillsDir = path.join(workspacePath, '.agents', 'skills');
+  const hugeBody = '# Huge\n' + 'A'.repeat(200_000);
+  await writeSkill(skillsDir, 'huge-skill', `---\nname: Huge Skill\ndescription: Very large body\n---\n${hugeBody}`);
+  for (let i = 0; i < 4; i++) {
+    await writeSkill(skillsDir, `extra-${i}`, `---\nname: Extra ${i}\ndescription: Desc ${i}\n---\nBody ${i}`);
+  }
+
+  const capped = await scanSkills({ workspacePath, homeDir, maxSkills: 3 });
+  expect(capped.skills).toHaveLength(3);
+  expect(capped.warnings.join('\n')).toContain('capped at 3');
+
+  const full = await scanSkills({ workspacePath, homeDir });
+  const hugeEntry = full.skills.find(s => s.skill.name === 'Huge Skill');
+  expect(hugeEntry).toBeDefined();
+  expect(hugeEntry!.body.length).toBeLessThanOrEqual(MAX_METADATA_READ_BYTES);
+
+  const detail = await readSkillDetail(hugeEntry!.skill, full.trustedRoots, 4_000);
+  expect(detail).not.toBeNull();
+  expect(detail!.excerpt).toBe(hugeBody.slice(0, 4_000));
+  expect(detail!.truncated).toBe(true);
+  expect(detail!.bodyLength).toBeGreaterThan(100_000);
 });

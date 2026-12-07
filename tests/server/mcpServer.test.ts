@@ -11,17 +11,26 @@ import { useTempDirectory, writeSkill } from './fixture.js';
 const temp = useTempDirectory();
 
 it('exposes the picker UI and executes every tool over the MCP protocol', async () => {
-  const workspacePath = temp();
+  const workspacePath = path.join(temp(), 'primary');
+  const allowedOther = path.join(temp(), 'allowed-other');
+  const unauthorizedOther = path.join(temp(), 'unauthorized-other');
   const skillRoot = path.join(workspacePath, '.agents', 'skills');
   const body = '# Instructions\n' + 'x'.repeat(4_100);
   const skillFile = await writeSkill(skillRoot, 'formatter', `---\nname: Formatter\ndescription: Format YAML\n---\n${body}`);
-  const another = await writeSkill(path.join(temp(), 'other', '.agent', 'skills'), 'other', '# Other');
+  const another = await writeSkill(path.join(allowedOther, '.agent', 'skills'), 'other', '# Other');
+  await writeSkill(path.join(unauthorizedOther, '.agent', 'skills'), 'secret-skill', '# Unauthorized');
   const privateFile = await writeSkill(workspacePath, 'private', 'Secret material');
   const appHtmlPath = path.join(temp(), 'app.html');
   const html = '<!doctype html><title>Picker</title>';
   await writeFile(appHtmlPath, html);
   const dataDir = path.join(temp(), 'data');
-  const server = createMcpServer({ workspacePath, dataDir, appHtmlPath, homeDir: path.join(temp(), 'empty-home') });
+  const server = createMcpServer({
+    workspacePath,
+    allowedWorkspaceRoots: [workspacePath, allowedOther],
+    dataDir,
+    appHtmlPath,
+    homeDir: path.join(temp(), 'empty-home'),
+  });
   const client = new Client({ name: 'skill-picker-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const call = (name: string, args?: Record<string, unknown>) =>
@@ -47,9 +56,13 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
     expect((await client.listResources()).resources).toEqual([{ name: 'Skill Picker', ...resource }]);
     expect((await client.readResource({ uri: APP_RESOURCE_URI })).contents).toEqual([{ ...resource, text: html }]);
 
+    // MCP-01: Text-only client (no UI extension advertised) receives readable skill list in content
     const id = 'workspace:formatter';
     const opened = await call('open_skill_picker', {});
-    expect(opened.content).toEqual([{ type: 'text', text: 'Skill Picker opened with 1 matching skills.' }]);
+    const openedText = (opened.content[0] as { type: string; text: string }).text;
+    expect(openedText).toContain('Discovered 1 matching skills (text mode):');
+    expect(openedText).toContain('Formatter [workspace]');
+    expect(openedText).toContain('Format YAML');
     expect(opened.structuredContent).toMatchObject({
       skills: [{ id, skillFilePath: await realpath(skillFile) }],
       counts: { total: 1, workspace: 1, pinned: 0 },
@@ -65,8 +78,20 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
       .toMatchObject({ skills: [{ id }], counts: { pinned: 1 } });
     expect((await call('app_list_skills', { source: 'builtin' })).structuredContent)
       .toMatchObject({ skills: [], counts: { total: 1 } });
-    expect((await call('app_list_skills', { workspacePath: path.join(temp(), 'other') })).structuredContent)
+
+    // SEC-02: Authorized second workspace succeeds, unauthorized workspace is denied across all tools
+    expect((await call('app_list_skills', { workspacePath: allowedOther })).structuredContent)
       .toMatchObject({ skills: [{ id: 'workspace:other', skillFilePath: await realpath(another) }] });
+    for (const [toolName, args] of [
+      ['open_skill_picker', { workspacePath: unauthorizedOther }],
+      ['app_list_skills', { workspacePath: unauthorizedOther }],
+      ['app_get_skill_detail', { id: 'workspace:secret-skill', workspacePath: unauthorizedOther }],
+      ['app_build_context', { selectedIds: ['workspace:secret-skill'], workspacePath: unauthorizedOther }],
+    ] as const) {
+      const denied = await call(toolName, args);
+      expect(denied.isError).toBe(true);
+      expect((denied.content[0] as { text: string }).text).toContain('outside authorized workspace roots');
+    }
 
     const detail = await call('app_get_skill_detail', { id });
     expect(detail.structuredContent).toMatchObject({
@@ -79,7 +104,7 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
       expect(rejected.structuredContent).toBeUndefined();
     }
     expect((await call('app_get_skill_detail', {})).isError).toBe(true);
-    expect((await call('app_get_skill_detail', { id, workspacePath: path.join(temp(), 'other') })).isError).toBe(true);
+    expect((await call('app_get_skill_detail', { id, workspacePath: allowedOther })).isError).toBe(true);
 
     const context = await call('app_build_context', { selectedIds: [id, ...invalidIds, id] });
     expect(context.structuredContent).toEqual({
@@ -103,15 +128,56 @@ it('exposes the picker UI and executes every tool over the MCP protocol', async 
   }
 });
 
-it('resolves CLI paths and gives --app-html precedence over the environment', () => {
-  const env = { SKILL_SELECTOR_APP_HTML: 'env.html' };
-  expect(parseCliArgs(['--data-dir', 'picker data', '--workspace=work', '--app-html', 'override.html'], env, temp()))
-    .toEqual({
-      dataDir: path.join(temp(), 'picker data'),
-      workspacePath: path.join(temp(), 'work'),
-      appHtmlPath: path.join(temp(), 'override.html'),
-    });
-  expect(parseCliArgs([], env, temp()).appHtmlPath).toBe(path.join(temp(), 'env.html'));
+it('adapts open_skill_picker text summary when client advertises UI capabilities', async () => {
+  const workspacePath = path.join(temp(), 'ui-ws');
+  await writeSkill(path.join(workspacePath, '.agents', 'skills'), 'alpha', '---\nname: Alpha\ndescription: Alpha helper\n---\n# Alpha');
+  const appHtmlPath = path.join(temp(), 'app.html');
+  await writeFile(appHtmlPath, '<!doctype html>');
+  const server = createMcpServer({
+    workspacePath,
+    dataDir: path.join(temp(), 'ui-data'),
+    appHtmlPath,
+    homeDir: path.join(temp(), 'empty-home'),
+  });
+  const client = new Client(
+    { name: 'antigravity-ui-test', version: '1.0.0' },
+    { capabilities: { experimental: { 'io.modelcontextprotocol/ui': {} } } },
+  );
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const opened = await client.callTool({ name: 'open_skill_picker', arguments: {} }, CallToolResultSchema);
+    const text = (opened.content[0] as { text: string }).text;
+    expect(text).toContain('Skill Picker opened with 1 matching skills.');
+    expect(text).toContain('Alpha [workspace]');
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+it('resolves CLI paths, allowed workspaces, and gives --app-html precedence over the environment', () => {
+  const env = {
+    SKILL_SELECTOR_APP_HTML: 'env.html',
+    SKILL_SELECTOR_ALLOWED_WORKSPACES: ['extra-a', 'extra-b'].join(path.delimiter),
+  };
+  expect(parseCliArgs(
+    ['--data-dir', 'picker data', '--workspace=work', '--allowed-workspace', 'cli-extra', '--app-html', 'override.html'],
+    env,
+    temp(),
+  )).toEqual({
+    dataDir: path.join(temp(), 'picker data'),
+    workspacePath: path.join(temp(), 'work'),
+    allowedWorkspaceRoots: [
+      path.join(temp(), 'work'),
+      path.join(temp(), 'cli-extra'),
+      path.join(temp(), 'extra-a'),
+      path.join(temp(), 'extra-b'),
+    ],
+    appHtmlPath: path.join(temp(), 'override.html'),
+  });
+  expect(parseCliArgs([], { SKILL_SELECTOR_APP_HTML: 'env.html' }, temp()).appHtmlPath).toBe(path.join(temp(), 'env.html'));
   expect(parseCliArgs([], {}, temp()).appHtmlPath).toMatch(/dist[/\\]app[/\\]index\.html$/);
   expect(parseCliArgs([], {}, temp()).workspacePath).toBe(temp());
   expect(() => parseCliArgs(['--workspace'], env, temp())).toThrow();

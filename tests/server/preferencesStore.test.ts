@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, it } from 'vitest';
 import { MAX_PINNED_IDS, MAX_RECENT_IDS, PreferencesStore } from '../../src/server/preferencesStore.js';
 import { useTempDirectory } from './fixture.js';
@@ -57,4 +59,42 @@ it('allows retry after filesystem and validation errors without changing saved p
   await expect(store.save({ recentIds: [''] })).rejects.toThrow();
   expect(await store.load()).toEqual({ ...defaults, pinnedIds: ['a'] });
   expect(await readdir(blocked)).toEqual(['preferences.json']);
+});
+
+it('preserves independent field updates across two concurrent OS processes', async () => {
+  const dataDir = path.join(temp(), 'multi-proc');
+  await mkdir(dataDir, { recursive: true });
+  const storeModuleUrl = pathToFileURL(
+    path.resolve(process.cwd(), 'dist', 'server', 'server', 'preferencesStore.js'),
+  ).href;
+
+  function runWorker(patchJson: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const code = `
+        import { PreferencesStore } from ${JSON.stringify(storeModuleUrl)};
+        const store = new PreferencesStore(${JSON.stringify(dataDir)});
+        const patch = JSON.parse(${JSON.stringify(patchJson)});
+        for (let i = 0; i < 5; i++) {
+          await store.save(patch);
+        }
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: 'pipe' });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('exit', code => {
+        if (code === 0) resolve();
+        else reject(new Error(`Worker exited ${code}: ${stderr}`));
+      });
+    });
+  }
+
+  await Promise.all([
+    runWorker(JSON.stringify({ pinnedIds: ['workspace:proc-a'] })),
+    runWorker(JSON.stringify({ defaultFilter: 'plugin' })),
+  ]);
+
+  const final = await new PreferencesStore(dataDir).load();
+  expect(final.pinnedIds).toEqual(['workspace:proc-a']);
+  expect(final.defaultFilter).toBe('plugin');
 });
