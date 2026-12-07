@@ -1,5 +1,6 @@
 import { mkdir, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -216,6 +217,82 @@ it('SEC-03: enforces full serialized payload byte budget across skills, warnings
   const bounded = enforcePayloadBudget(hugeResult, budget);
   expect(Buffer.byteLength(JSON.stringify(bounded), 'utf8')).toBeLessThanOrEqual(budget);
   expect(bounded.warnings.length).toBeLessThanOrEqual(21);
+});
+
+it('discovers workspace skills from registered Antigravity projects (~/.gemini/config/projects/*.json) across open, refresh, detail, and context', async () => {
+  const defaultCwd = path.join(temp(), 'default-cwd');
+  const registeredProject = path.join(temp(), 'Antigravity项目');
+  const homeDir = path.join(temp(), 'agy-home');
+  const projectsDir = path.join(homeDir, '.gemini', 'config', 'projects');
+  await mkdir(defaultCwd, { recursive: true });
+  await mkdir(projectsDir, { recursive: true });
+
+  const originSkill = await writeSkill(
+    path.join(registeredProject, '.agents', 'skills'),
+    'origin-2022-local',
+    '---\nname: origin-2022-local\ndescription: Local Origin 2022 plotting helper\n---\n# Origin 2022 Guide',
+  );
+  await writeFile(
+    path.join(projectsDir, 'proj-1.json'),
+    JSON.stringify({
+      id: 'proj-1',
+      name: 'Antigravity项目',
+      projectResources: {
+        resources: [{ folderUri: pathToFileURL(registeredProject).href }],
+      },
+    }),
+  );
+
+  const appHtmlPath = path.join(temp(), 'app.html');
+  await writeFile(appHtmlPath, '<!doctype html>');
+  const server = createMcpServer({
+    workspacePath: defaultCwd,
+    dataDir: path.join(temp(), 'proj-data'),
+    appHtmlPath,
+    homeDir,
+  });
+  const client = new Client({ name: 'registered-projects-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const call = (name: string, args?: Record<string, unknown>) =>
+    client.callTool({ name, arguments: args }, CallToolResultSchema);
+
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    // 1. open_skill_picker({}) discovers origin-2022-local from registered project
+    const opened = await call('open_skill_picker', {});
+    const openedData = opened.structuredContent as unknown as ListSkillsResult;
+    expect(openedData.skills.map(s => s.name)).toContain('origin-2022-local');
+
+    // 2. Refresh, detail, and context using returned workspacePath still resolve origin-2022-local!
+    const refreshed = await call('app_list_skills', { workspacePath: openedData.workspacePath });
+    expect((refreshed.structuredContent as unknown as ListSkillsResult).skills.map(s => s.name))
+      .toContain('origin-2022-local');
+
+    const detail = await call('app_get_skill_detail', {
+      id: 'workspace:origin-2022-local',
+      workspacePath: openedData.workspacePath,
+    });
+    expect(detail.isError).not.toBe(true);
+    expect(detail.structuredContent).toMatchObject({
+      skill: { name: 'origin-2022-local', skillFilePath: await realpath(originSkill) },
+      excerpt: '# Origin 2022 Guide',
+    });
+
+    const ctx = await call('app_build_context', {
+      selectedIds: ['workspace:origin-2022-local'],
+      workspacePath: openedData.workspacePath,
+    });
+    expect(ctx.isError).not.toBe(true);
+    expect(ctx.structuredContent).toMatchObject({
+      selectedIds: ['workspace:origin-2022-local'],
+      contextText: expect.stringContaining(await realpath(originSkill)),
+    });
+  } finally {
+    await client.close();
+    await server.close();
+  }
 });
 
 it('resolves CLI paths, allowed workspaces, and gives --app-html precedence over the environment', () => {

@@ -1,8 +1,9 @@
 import { constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
+import { lstat, open, opendir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SkillItem, SkillSource } from '../shared/types.js';
 import { MAX_FRONTMATTER_CHARS, parseFrontmatter } from './frontmatterParser.js';
 
@@ -19,6 +20,8 @@ export interface ScanOptions {
   workspacePath?: string;
   /** Upper boundary root when walking upward toward .git (SEC-02). */
   authorizedWorkspaceRoot?: string;
+  /** Additional authorized workspace directories (e.g. MCP roots & Antigravity registered projects). */
+  extraWorkspacePaths?: string[];
   homeDir?: string;
   includeShadowed?: boolean;
   /** Maximum number of skills returned per scan (defaults to MAX_SKILLS_PER_SCAN). */
@@ -27,6 +30,84 @@ export interface ScanOptions {
   maxCandidates?: number;
   /** Maximum total bytes read across all candidates in a single scan (defaults to MAX_TOTAL_READ_BYTES). */
   maxTotalReadBytes?: number;
+}
+
+export interface DiscoveredProject {
+  path: string;
+  name: string;
+}
+
+const MAX_PROJECT_FILES = 100;
+const MAX_PROJECT_FILE_BYTES = 64 * 1024;
+
+/**
+ * Discovers workspace folder paths registered in Antigravity's ~/.gemini/config/projects/*.json.
+ */
+export async function discoverAntigravityProjects(homeDir = homedir()): Promise<DiscoveredProject[]> {
+  let home: string;
+  try {
+    home = await realpath(homeDir);
+  } catch {
+    return [];
+  }
+  const projectsDir = path.join(home, '.gemini', 'config', 'projects');
+  let canonicalProjectsDir: string;
+  try {
+    canonicalProjectsDir = await realpath(projectsDir);
+    if (!isInside(home, canonicalProjectsDir) || !(await stat(canonicalProjectsDir)).isDirectory()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+
+  const discovered: DiscoveredProject[] = [];
+  const seen = new Set<string>();
+  let dir: Awaited<ReturnType<typeof opendir>> | undefined;
+  let scannedFiles = 0;
+
+  try {
+    dir = await opendir(canonicalProjectsDir);
+    for await (const entry of dir) {
+      if (scannedFiles >= MAX_PROJECT_FILES) break;
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      scannedFiles++;
+
+      const filePath = path.join(canonicalProjectsDir, entry.name);
+      try {
+        const meta = await lstat(filePath);
+        if (meta.isSymbolicLink() || !meta.isFile() || meta.size > MAX_PROJECT_FILE_BYTES) continue;
+        const parsed = JSON.parse(await readFile(filePath, 'utf8')) as {
+          projectResources?: { resources?: Array<{ folderUri?: unknown }> };
+        };
+        const resources = parsed?.projectResources?.resources;
+        if (!Array.isArray(resources)) continue;
+
+        for (const res of resources) {
+          if (typeof res?.folderUri !== 'string' || !res.folderUri.startsWith('file://')) continue;
+          try {
+            const fsPath = fileURLToPath(res.folderUri);
+            const canonicalFolder = await realpath(fsPath);
+            if (!(await stat(canonicalFolder)).isDirectory()) continue;
+            const key = process.platform === 'win32' ? canonicalFolder.toLowerCase() : canonicalFolder;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            discovered.push({ path: canonicalFolder, name: path.basename(canonicalFolder) || canonicalFolder });
+          } catch {
+            // Skip missing or inaccessible project folder
+          }
+        }
+      } catch {
+        // Ignore malformed project JSON
+      }
+    }
+  } catch {
+    return [];
+  } finally {
+    await dir?.close().catch(() => undefined);
+  }
+
+  return discovered.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export interface ScannedSkill {
@@ -374,6 +455,28 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
     for (const base of bases) {
       for (const folder of workspaceFolders) {
         await addRoot(path.join(base, folder, 'skills'), base, 'workspace');
+      }
+    }
+  }
+
+  // Also scan additional authorized workspaces (e.g., MCP roots & registered Antigravity projects)
+  if (options.extraWorkspacePaths?.length) {
+    const primaryKey = workspacePath
+      ? (process.platform === 'win32' ? workspacePath.toLowerCase() : workspacePath)
+      : null;
+    const seenExtra = new Set<string>(primaryKey ? [primaryKey] : []);
+    for (const extraPath of options.extraWorkspacePaths) {
+      try {
+        const resolved = await realpath(path.resolve(extraPath));
+        if (!(await stat(resolved)).isDirectory()) continue;
+        const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        if (seenExtra.has(key)) continue;
+        seenExtra.add(key);
+        for (const folder of workspaceFolders) {
+          await addRoot(path.join(resolved, folder, 'skills'), resolved, 'workspace');
+        }
+      } catch {
+        // Skip inaccessible extra workspace
       }
     }
   }

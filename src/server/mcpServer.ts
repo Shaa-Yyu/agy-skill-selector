@@ -1,5 +1,6 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -10,7 +11,13 @@ import {
 } from '../shared/types.js';
 import { buildContext } from './contextBuilder.js';
 import { PreferencesStore, preferencesPatchSchema } from './preferencesStore.js';
-import { isSameOrInside, readSkillDetail, scanSkills, skillSources } from './skillScanner.js';
+import {
+  discoverAntigravityProjects,
+  isSameOrInside,
+  readSkillDetail,
+  scanSkills,
+  skillSources,
+} from './skillScanner.js';
 
 const EXCERPT_LIMIT = 4_000;
 export const MAX_PAYLOAD_BYTES = 512 * 1024;
@@ -129,36 +136,82 @@ export function createMcpServer(options: ServerOptions): McpServer {
   const server = new McpServer({ name: 'agy-skill-selector', version: '1.0.0' });
   const store = new PreferencesStore(options.dataDir);
 
+  async function getClientMcpRoots(): Promise<string[]> {
+    const caps = server.server.getClientCapabilities() as Record<string, unknown> | undefined;
+    if (!caps || !('roots' in caps)) return [];
+    try {
+      const response = await server.server.listRoots();
+      const paths: string[] = [];
+      for (const root of response.roots ?? []) {
+        if (typeof root?.uri === 'string' && root.uri.startsWith('file://')) {
+          try {
+            paths.push(fileURLToPath(root.uri));
+          } catch {
+            // Ignore malformed file URI
+          }
+        }
+      }
+      return paths;
+    } catch {
+      return [];
+    }
+  }
+
   async function resolveAuthorizedWorkspace(requestedWorkspace?: string): Promise<
-    { ok: true; workspacePath?: string; authorizedRoot?: string } | { ok: false; error: string }
+    { ok: true; workspacePath?: string; authorizedRoot?: string; extraWorkspacePaths?: string[] } | { ok: false; error: string }
   > {
     const configuredRoots = options.allowedWorkspaceRoots?.length
       ? options.allowedWorkspaceRoots
       : (options.workspacePath ? [options.workspacePath] : []);
 
+    const [clientRoots, registeredProjects] = await Promise.all([
+      getClientMcpRoots(),
+      discoverAntigravityProjects(options.homeDir),
+    ]);
+    const dynamicWorkspacePaths = [
+      ...clientRoots,
+      ...registeredProjects.map(p => p.path),
+    ];
+
+    const allCandidateRoots = [...configuredRoots, ...dynamicWorkspacePaths];
     const canonicalRoots: string[] = [];
-    for (const root of configuredRoots) {
+    const seenRoots = new Set<string>();
+    for (const root of allCandidateRoots) {
       try {
-        canonicalRoots.push(await realpath(path.resolve(root)));
+        const canonical = await realpath(path.resolve(root));
+        const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+        if (!seenRoots.has(key)) {
+          seenRoots.add(key);
+          canonicalRoots.push(canonical);
+        }
       } catch {
-        // Ignore unresolvable configured root
+        // Ignore unresolvable root
+      }
+    }
+
+    const primaryWorkspace = clientRoots[0] ?? options.workspacePath;
+    let canonicalPrimary: string | undefined;
+    if (primaryWorkspace) {
+      try {
+        canonicalPrimary = await realpath(path.resolve(primaryWorkspace));
+      } catch {
+        canonicalPrimary = undefined;
       }
     }
 
     if (!requestedWorkspace) {
-      let defaultRoot: string | undefined;
-      if (options.workspacePath) {
-        try {
-          const canonicalDefault = await realpath(path.resolve(options.workspacePath));
-          defaultRoot = canonicalRoots.find(root => isSameOrInside(root, canonicalDefault)) ?? canonicalDefault;
-        } catch {
-          defaultRoot = canonicalRoots[0];
-        }
-      }
-      return { ok: true, workspacePath: options.workspacePath, authorizedRoot: defaultRoot };
+      const defaultRoot = canonicalPrimary
+        ? (canonicalRoots.find(root => isSameOrInside(root, canonicalPrimary!)) ?? canonicalPrimary)
+        : canonicalRoots[0];
+      return {
+        ok: true,
+        workspacePath: primaryWorkspace,
+        authorizedRoot: defaultRoot,
+        extraWorkspacePaths: dynamicWorkspacePaths,
+      };
     }
 
-    if (configuredRoots.length === 0) {
+    if (canonicalRoots.length === 0) {
       return { ok: false, error: 'Workspace path is not authorized by server configuration.' };
     }
 
@@ -180,7 +233,17 @@ export function createMcpServer(options: ServerOptions): McpServer {
       };
     }
 
-    return { ok: true, workspacePath: canonicalRequested, authorizedRoot: matchedRoot };
+    const isDefaultWorkspace = canonicalPrimary !== undefined && (
+      process.platform === 'win32'
+        ? canonicalRequested.toLowerCase() === canonicalPrimary.toLowerCase()
+        : canonicalRequested === canonicalPrimary
+    );
+    return {
+      ok: true,
+      workspacePath: canonicalRequested,
+      authorizedRoot: matchedRoot,
+      extraWorkspacePaths: isDefaultWorkspace ? dynamicWorkspacePaths : undefined,
+    };
   }
 
   function clientSupportsAppsUi(): boolean {
@@ -197,8 +260,19 @@ export function createMcpServer(options: ServerOptions): McpServer {
     return false;
   }
 
-  const scan = (workspacePath?: string, authorizedWorkspaceRoot?: string, includeShadowed?: boolean) =>
-    scanSkills({ workspacePath, authorizedWorkspaceRoot, homeDir: options.homeDir, includeShadowed });
+  const scan = (
+    workspacePath?: string,
+    authorizedWorkspaceRoot?: string,
+    extraWorkspacePaths?: string[],
+    includeShadowed?: boolean,
+  ) =>
+    scanSkills({
+      workspacePath,
+      authorizedWorkspaceRoot,
+      extraWorkspacePaths,
+      homeDir: options.homeDir,
+      includeShadowed,
+    });
 
   async function listSkills(args: {
     workspacePath?: string;
@@ -210,7 +284,7 @@ export function createMcpServer(options: ServerOptions): McpServer {
     if (!auth.ok) return auth;
 
     const [{ skills: entries, workspacePath, warnings, scannedAt }, preferences] = await Promise.all([
-      scan(auth.workspacePath, auth.authorizedRoot, args.includeShadowed),
+      scan(auth.workspacePath, auth.authorizedRoot, auth.extraWorkspacePaths, args.includeShadowed),
       store.load(),
     ]);
     const pinned = new Set(preferences.pinnedIds);
@@ -275,7 +349,12 @@ export function createMcpServer(options: ServerOptions): McpServer {
     const auth = await resolveAuthorizedWorkspace(workspacePath);
     if (!auth.ok) return toolError(auth.error);
 
-    const { skills, trustedRoots } = await scan(auth.workspacePath, auth.authorizedRoot, true);
+    const { skills, trustedRoots } = await scan(
+      auth.workspacePath,
+      auth.authorizedRoot,
+      auth.extraWorkspacePaths,
+      true,
+    );
     const entry = skills.find(({ skill }) => skill.id === id);
     if (!entry) return toolError('Skill ID was not found in the scanned workspace.');
 
@@ -308,7 +387,12 @@ export function createMcpServer(options: ServerOptions): McpServer {
     const auth = await resolveAuthorizedWorkspace(workspacePath);
     if (!auth.ok) return toolError(auth.error);
 
-    const { skills } = await scan(auth.workspacePath, auth.authorizedRoot, true);
+    const { skills } = await scan(
+      auth.workspacePath,
+      auth.authorizedRoot,
+      auth.extraWorkspacePaths,
+      true,
+    );
     const context = buildContext(selectedIds, new Map(skills.map(({ skill }) => [skill.id, skill])));
     const result: BuildContextResult = {
       ...context,
