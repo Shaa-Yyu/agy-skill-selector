@@ -76,3 +76,33 @@
 |---|---|---|---|---|---|---|---|
 | TEST-01 | Medium | `tests/server/packaging.test.ts:15` | 新增打包用例直接依赖仓库已有的 dist/server 和 dist/app，双进程偏好测试也直接导入 dist 中的 JavaScript。npm test 只执行 vitest run。 | 干净检出安装依赖后直接执行 npm test 会因缺少构建产物而失败。有旧产物时，部分测试还可能验证旧代码。 | 让测试从当前源码在隔离临时目录构建所需入口，或在测试命令中显式准备并使用本次构建的产物。 | 静态核对 package.json、buildPluginBundle 的输入存在性检查，以及 tests/server/preferencesStore.test.ts 第 68 行。只读核验未移除现有产物。 | Fixed |
 
+## 阶段 6 修复核验（Round 1）
+- **Run ID**: `agy-skill-selector-20261207135050-10f59d`
+- **Branch / HEAD**: `dual-ai/skill-selector-v1` @ `a8f371aa147e30d99f803b3f2370b4997f7c3bd4`
+- **Codex Model**: `gpt-6.2-sol`
+- **Codex Session ID**: `01a250fe-6057-7a50-93e0-dee6c0512c87`
+- **Verification Verdict**: `fail`
+- **Resolved IDs**: `APP-02`, `APP-04`, `APP-07`, `MCP-01`, `PKG-02`, `PARSE-01`, `TEST-01`
+- **Remaining Open (incl. Regressions)**: Critical=0, High=1, Medium=7, Low=0
+- **Verified At**: 2026-12-07T14:55:21.794Z
+已对分支 dual-ai/skill-selector-v1 的 a8f371aa147e30d99f803b3f2370b4997f7c3bd4 完成增量核验。13 项中确认关闭 7 项，6 项仍需修复，另发现 2 项新回归。工作树在核验前后均干净。
+**核验说明**：独立执行 npm.cmd run typecheck，退出码 0。静态展开确认 8 个测试文件、43 项用例，核对打包和双进程测试从当前源码在临时目录生成所需入口。全程只读，因此未重跑会写文件的无 dist/ 测试或 npm run build。交接记录报告 npm test 先失败后通过、npm run build 通过，但未提供首次失败明细或证明通过时不存在 dist/ 的记录。独立实测现有 Windows 插件包的 stdio 握手、UI 能力协商、app-only 元数据与资源 MIME。包内 HTML 为 305,968 字节，与当前 dist/app 输出一致，未发现外部脚本或样式标签。基于当前 dist/server 的内存重打包与现有服务端包逐字节一致，外部导入仅为 Node 内置模块。另在内存中执行当前解析器，6 个 LF 和 CRLF 标量用例通过。实际 Antigravity 宿主与 POSIX 安装未运行。
+
+### 未关闭问题
+
+| ID | Severity | File | Problem | Impact | Suggestion | Verification | Status |
+|---|---|---|---|---|---|---|---|
+| SEC-01 | High | `src/server/skillScanner.ts:193` | 打开前后的目录身份检查都逐段按路径执行。叶节点身份与文件句柄绑定，但中间目录的身份没有与该句柄绑定。 | 目录在多次独立路径解析之间变化时，检查仍无法证明读取的文件属于受信任根。 | 使用操作系统支持的受限路径解析，基于已验证的目录句柄打开文件。无法确认归属时停止读取。 | 静态追踪 snapshotTrustedChain、open、handle.stat 和 verifyChainUnchanged。现有测试覆盖打开前换入 junction 后保持链接的情形。 | Open |
+| APP-05 | Medium | `src/app/ui.ts:415` | 列表请求在收藏写入排队后发出时，会捕获本次变更的版本。如果服务端先读到旧偏好，列表响应又在保存确认后抵达，版本与待保存数量检查都会通过。 | 刚确认的收藏可被旧快照覆盖，下一次收藏操作可能把丢失写回磁盘。 | 用服务端偏好修订号拒绝旧快照，或在本地保存提交时使与其重叠的列表快照失效。 | 静态追踪 enqueuePinDelta、refreshSkills 和 mergeIncomingPreferences。现有用例覆盖列表请求先于收藏变更的顺序。 | Open |
+| PKG-03 | Medium | `scripts/build-plugin.mjs:115` | 模块检查发生在 esbuild 的 onLoad 阶段。默认解析会折叠链接，加载回调可能只看到解析后的目标。检查也接受已解析的构建根和 HTML 父目录，未验证这些根本身。 | 默认拒绝构建输入链接的策略存在缺口，链接指向允许的依赖目录时可被当作普通依赖加载。 | 保留并校验模块解析的原始路径，检查构建根及 HTML 路径各段，并明确允许的依赖链接范围。 | 静态核对 esbuild 配置、onLoad 和 HTML 父目录检查。现有新增用例的链接目标位于所有允许根之外。 | Open |
+| SEC-02 | Medium | `src/server/skillScanner.ts:325` | 正常路径已限定向上发现的范围。扫描器重新解析授权根失败时会清除边界并继续扫描，也未校验重新解析后的工作区仍位于该根内。 | 授权路径在检查和扫描之间变化时，扫描可能扩大范围。 | 授权根解析失败或工作区脱离授权根时终止工作区扫描，并在整个请求内使用同一已校验边界。 | 追踪 resolveAuthorizedWorkspace 到 scanSkills。realpath 失败分支将 authorizedRoot 设为 undefined，随后仍调用 workspaceBases。 | Open |
+| SEC-03 | Medium | `src/server/skillScanner.ts:313` | 候选计数和读取字节预算限制了文件检查，但扫描仍在计数前一次性读取、过滤并排序目录的全部条目。插件根发现也在候选预算之外。 | 大型技能目录或插件目录仍可在触及候选预算之前消耗大量时间和内存。 | 把目录枚举和插件根发现计入预算，并采用有界的目录遍历。 | 静态核对 readdir、插件根发现与 visitedCandidates 的执行顺序。列表序列化预算和文件读取预算已有改善。 | Open |
+| STATE-01 | Medium | `src/server/preferencesStore.ts:120` | 锁超过 60 秒即可回收，即使持有进程仍存活。回收时的内容复查与重命名也不是同一个原子操作。 | 慢写入或并发回收仍可能破坏互斥，使独立字段更新彼此覆盖。 | 采用操作系统锁或事务存储，或使用能保证只有已确认退出的所有者才会被安全接管的锁协议。 | 静态跟踪 hardExpired、readFile、rename 和提交前所有权检查。所有权检查与实际提交之间仍有间隔。 | Open |
+
+### 新增回归问题
+
+| ID | Severity | File | Problem | Impact | Suggestion | Verification | Status |
+|---|---|---|---|---|---|---|---|
+| PKG-04 | Medium | `scripts/install-plugin.mjs:131` | 新增 stdio 预检监听了子进程的 error，但没有监听 child.stdin 的 error。子进程提前退出时，握手写入产生的管道错误可绕过 Promise 的失败处理。 | 无效启动配置可能让安装进程异常退出，并遗留暂存目录或临时数据目录。 | 在首次写入前监听 stdin 错误，并将其交给预检的失败和清理流程。 | 静态核对 spawn 之后的监听器与 sendRpc。stdin.write 和 stdin.end 的异步流错误没有对应处理器。 | Open |
+| STATE-02 | Medium | `src/server/mcpServer.ts:115` | 为满足列表响应预算，服务端可能裁剪 pinnedIds。前端将裁剪后的数组当成完整收藏状态。 | 偏好超出响应预算时，后续一次收藏操作可能永久删除本次响应省略的收藏。 | 让收藏工具接受单项变更，或明确标注列表中的偏好快照不完整，并禁止把它整表写回。 | 静态追踪 enforcePayloadBudget 的 pinnedIds.pop、前端 confirmedPinnedIds 更新和 app_save_preferences 的整数组提交。 | Open |
+

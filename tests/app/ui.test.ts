@@ -135,6 +135,7 @@ function makeListResult(skills: SkillItem[], workspacePath: string, prefs?: Part
     pinnedIds: prefs?.pinnedIds ?? [],
     recentIds: prefs?.recentIds ?? [],
     defaultFilter: prefs?.defaultFilter ?? 'all',
+    revision: prefs?.revision ?? 0,
   };
   return {
     skills,
@@ -377,10 +378,17 @@ describe('SkillPicker UI controller review regression tests', () => {
         }
         if (name === 'app_save_preferences') {
           pinCallCount++;
-          const pins = [...(args.pinnedIds as string[])];
-          savedPinPayloads.push(pins);
+          const delta = args.pinDelta as { id: string; action: 'pin' | 'unpin' };
+          savedPinPayloads.push([`${delta.action}:${delta.id}`]);
           if (pinCallCount === 1) return (await firstPinGate.promise) as T;
-          return { preferences: { pinnedIds: pins, recentIds: [], defaultFilter: 'all' } } as T;
+          return {
+            preferences: {
+              pinnedIds: delta.action === 'pin' ? [delta.id] : [],
+              recentIds: [],
+              defaultFilter: 'all',
+              revision: 2,
+            },
+          } as T;
         }
         throw new Error(name);
       },
@@ -401,15 +409,15 @@ describe('SkillPicker UI controller review regression tests', () => {
     raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillA')[0].dispatch('click');
     raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillB')[0].dispatch('click');
 
-    // Reject pin A; queued pin B must compute against confirmedPinnedIds=[] and save ONLY ['workspace:b']!
+    // Reject pin A; queued pin B sends incremental pinDelta and never persists failed A!
     firstPinGate.reject(new Error('Transient write error'));
     await new Promise(r => setTimeout(r, 20));
-    expect(savedPinPayloads).toEqual([['workspace:a'], ['workspace:b']]);
+    expect(savedPinPayloads).toEqual([['pin:workspace:a'], ['pin:workspace:b']]);
     expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '取消收藏 SkillB')).toHaveLength(1);
     expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '收藏 SkillA')).toHaveLength(1);
 
-    // Now resolve the stale refresh carrying old pinnedIds: [] -> must NOT wipe confirmed SkillB pin!
-    staleListGate.resolve(makeListResult([skillA, skillB], '/ws', { pinnedIds: [] }));
+    // Now resolve the stale refresh carrying old revision 0 & pinnedIds: [] -> must NOT wipe confirmed SkillB pin!
+    staleListGate.resolve(makeListResult([skillA, skillB], '/ws', { pinnedIds: [], revision: 0 }));
     await new Promise(r => setTimeout(r, 15));
     expect(raw.skillList.findAll(n => n.getAttribute('aria-label') === '取消收藏 SkillB')).toHaveLength(1);
   });

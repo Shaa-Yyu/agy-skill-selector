@@ -1,6 +1,6 @@
 import { constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { SkillItem, SkillSource } from '../shared/types.js';
@@ -308,30 +308,58 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
     if (resolved) roots.push({ directory: resolved, source, pluginName });
   }
 
-  async function listDirectories(directory: string): Promise<string[]> {
+  let remainingDirBudget = maxCandidates;
+  let dirBudgetExceeded = false;
+
+  async function listDirectoriesBounded(directory: string): Promise<string[]> {
+    if (remainingDirBudget <= 0) {
+      dirBudgetExceeded = true;
+      return [];
+    }
+    const collected: string[] = [];
+    let dir: Awaited<ReturnType<typeof opendir>> | undefined;
     try {
-      const entries = await readdir(directory, { withFileTypes: true });
-      return entries.filter(entry => entry.isDirectory() || entry.isSymbolicLink()).map(entry => entry.name).sort();
+      dir = await opendir(directory);
+      for await (const entry of dir) {
+        if (entry.isDirectory() || entry.isSymbolicLink()) {
+          if (remainingDirBudget <= 0) {
+            dirBudgetExceeded = true;
+            break;
+          }
+          remainingDirBudget--;
+          collected.push(entry.name);
+        }
+      }
+      return collected.sort();
     } catch (error) {
       ignoreMissing(directory, error);
-      return [];
+      return collected.sort();
+    } finally {
+      await dir?.close().catch(() => undefined);
     }
   }
 
   let workspacePath: string | null = null;
   let authorizedRoot: string | undefined;
+  let authorizedRootFailed = false;
   if (options.authorizedWorkspaceRoot) {
     try {
       authorizedRoot = await realpath(path.resolve(options.authorizedWorkspaceRoot));
     } catch {
-      authorizedRoot = undefined;
+      authorizedRootFailed = true;
+      warnings.push(`Could not resolve authorized workspace root: ${options.authorizedWorkspaceRoot}`);
     }
   }
-  if (options.workspacePath) {
+  if (options.workspacePath && !authorizedRootFailed) {
     try {
       const resolved = await realpath(path.resolve(options.workspacePath));
-      if ((await stat(resolved)).isDirectory()) workspacePath = resolved;
-      else warnings.push(`Workspace is not a directory: ${options.workspacePath}`);
+      if (!(await stat(resolved)).isDirectory()) {
+        warnings.push(`Workspace is not a directory: ${options.workspacePath}`);
+      } else if (authorizedRoot && !isSameOrInside(authorizedRoot, resolved)) {
+        warnings.push(`Workspace escaped authorized root: ${options.workspacePath}`);
+      } else {
+        workspacePath = resolved;
+      }
     } catch {
       warnings.push(`Could not open workspace: ${options.workspacePath}`);
     }
@@ -362,7 +390,7 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
     await addRoot(path.join(config, 'skills'), home, 'global');
     const plugins = await canonicalDirectory(path.join(config, 'plugins'), home);
     if (plugins) {
-      for (const name of await listDirectories(plugins)) {
+      for (const name of await listDirectoriesBounded(plugins)) {
         const plugin = await canonicalDirectory(path.join(plugins, name), plugins);
         if (plugin) await addRoot(path.join(plugin, 'skills'), plugin, 'plugin', name);
       }
@@ -381,7 +409,7 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
 
   for (const root of roots) {
     if (capped) break;
-    for (const folder of await listDirectories(root.directory)) {
+    for (const folder of await listDirectoriesBounded(root.directory)) {
       if (skills.length >= maxSkills) {
         capped = true;
         warnings.push(`Skill scan capped at ${maxSkills} skills.`);
@@ -444,6 +472,9 @@ export async function scanSkills(options: ScanOptions = {}): Promise<ScanResult>
         ignoreMissing(candidate, error);
       }
     }
+  }
+  if (dirBudgetExceeded && !warnings.some(w => w.includes('candidate budget'))) {
+    warnings.push(`Skill scan candidate budget reached (${maxCandidates} entries).`);
   }
   return { skills, workspacePath, warnings, scannedAt: new Date().toISOString(), trustedRoots };
 }

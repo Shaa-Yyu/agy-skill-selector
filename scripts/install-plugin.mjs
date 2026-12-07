@@ -136,6 +136,9 @@ function verifyStagedStdioHandshake(stagingDir, serverCfg) {
       stderrBuffer += chunk.toString();
     });
 
+    // PKG-04: Capture async EPIPE/stream errors on stdin before any write
+    child.stdin.on('error', err => fail(err));
+
     child.on('error', err => fail(err));
     child.on('exit', code => {
       if (!settled) {

@@ -82,13 +82,20 @@ export async function buildPluginBundle(options = {}) {
     throw new Error(`Missing built single-file app: ${distAppHtml}. Run npm run build:app first.`);
   }
 
-  // PKG-03: Enforce identical symlink & containment checks on server entry and built app HTML
+  // PKG-03: Enforce identical symlink & containment checks on build roots, server entry, and built app HTML
+  if (fs.lstatSync(serverBuildRoot).isSymbolicLink()) {
+    throw new Error(`Refusing symbolic link serverBuildRoot: ${serverBuildRoot}`);
+  }
   assertNoSymlinksUnderRoot(compiledServerEntry, serverBuildRoot);
+  const appParentDir = path.dirname(distAppHtml);
+  if (fs.lstatSync(appParentDir).isSymbolicLink()) {
+    throw new Error(`Refusing symbolic link app output directory: ${appParentDir}`);
+  }
   const appStat = fs.lstatSync(distAppHtml);
   if (appStat.isSymbolicLink() || !appStat.isFile()) {
     throw new Error(`Built app HTML must be a regular file (not symlink): ${distAppHtml}`);
   }
-  const canonicalAppRoot = fs.realpathSync(path.dirname(distAppHtml));
+  const canonicalAppRoot = fs.realpathSync(appParentDir);
   if (!isSameOrInside(canonicalAppRoot, fs.realpathSync(distAppHtml))) {
     throw new Error(`Built app HTML resolves outside its output directory: ${distAppHtml}`);
   }
@@ -137,6 +144,7 @@ export async function buildPluginBundle(options = {}) {
       entryPoints: [compiledServerEntry],
       outfile: bundledServerOut,
       bundle: true,
+      preserveSymlinks: true,
       platform: 'node',
       format: 'esm',
       target: 'node20',

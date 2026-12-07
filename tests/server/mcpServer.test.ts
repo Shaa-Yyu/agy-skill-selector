@@ -74,7 +74,7 @@ it('exposes the picker UI to UI-capable clients and executes every tool over the
     expect((await call('open_skill_picker')).isError).not.toBe(true);
 
     expect((await call('app_save_preferences', { pinnedIds: [id], defaultFilter: 'pinned' })).structuredContent)
-      .toEqual({ preferences: { pinnedIds: [id], recentIds: [], defaultFilter: 'pinned' } });
+      .toEqual({ preferences: { pinnedIds: [id], recentIds: [], defaultFilter: 'pinned', revision: 1 } });
     expect((await call('app_save_preferences', { defaultFilter: 'invalid' })).isError).toBe(true);
     expect((await call('app_list_skills', { query: 'YAML', source: 'pinned' })).structuredContent)
       .toMatchObject({ skills: [{ id }], counts: { pinned: 1 } });
@@ -114,7 +114,7 @@ it('exposes the picker UI to UI-capable clients and executes every tool over the
       missingIds: invalidIds,
       contextText: expect.stringContaining(await realpath(skillFile)),
       quickSendPrompt: expect.stringContaining('Formatter'),
-      preferences: { pinnedIds: [id], recentIds: [id], defaultFilter: 'pinned' },
+      preferences: { pinnedIds: [id], recentIds: [id], defaultFilter: 'pinned', revision: 2 },
     });
     expect(context.structuredContent).not.toMatchObject({ contextText: expect.stringContaining('Secret material') });
     expect(JSON.parse(await readFile(path.join(dataDir, 'preferences.json'), 'utf8')).recentIds).toEqual([id]);

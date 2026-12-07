@@ -89,6 +89,7 @@ export function createSkillPickerController(
   };
   let confirmedPinnedIds: string[] = [];
   let confirmedDefaultFilter: FilterKey = 'all';
+  let confirmedPrefRevision = -1;
 
   // Committed view state (APP-02 & APP-07: never mutated by pending onToolInput until onToolResult commits!)
   let workspacePath: string | null = null;
@@ -411,19 +412,25 @@ export function createSkillPickerController(
   }
 
   function mergeIncomingPreferences(incoming: UserPreferences, snapshotPrefVersion: number): void {
-    // APP-05: Reject stale list preference snapshots generated before a newer local pin/filter mutation
-    const acceptPinned = pendingPinnedSaves === 0 && snapshotPrefVersion === prefMutationVersion;
-    const acceptFilter = pendingFilterSaves === 0 && snapshotPrefVersion === prefMutationVersion;
+    // APP-05: Reject stale snapshots by BOTH local mutation version AND server revision counter
+    const incomingRev = typeof incoming.revision === 'number' ? incoming.revision : -1;
+    const staleByRevision = incomingRev >= 0 && confirmedPrefRevision >= 0 && incomingRev < confirmedPrefRevision;
+    const acceptPinned = !staleByRevision && pendingPinnedSaves === 0 && snapshotPrefVersion === prefMutationVersion;
+    const acceptFilter = !staleByRevision && pendingFilterSaves === 0 && snapshotPrefVersion === prefMutationVersion;
 
     const nextPinned = acceptPinned ? [...incoming.pinnedIds] : preferences.pinnedIds;
     const nextFilter = acceptFilter ? incoming.defaultFilter : preferences.defaultFilter;
     if (acceptPinned) confirmedPinnedIds = [...incoming.pinnedIds];
     if (acceptFilter) confirmedDefaultFilter = incoming.defaultFilter;
+    if (!staleByRevision && incomingRev > confirmedPrefRevision) {
+      confirmedPrefRevision = incomingRev;
+    }
 
     preferences = {
       pinnedIds: nextPinned,
       recentIds: [...incoming.recentIds],
       defaultFilter: nextFilter,
+      revision: Math.max(incomingRev, confirmedPrefRevision, 0),
     };
   }
 
@@ -513,9 +520,8 @@ export function createSkillPickerController(
   }
 
   /**
-   * APP-05: Queue delta pin/unpin operations and always compute the next pinnedIds
-   * from `confirmedPinnedIds` inside the serialized queue so a failed earlier toggle
-   * is NEVER accidentally persisted by a subsequent queued toggle.
+   * APP-05 & STATE-02: Send incremental pinDelta mutations instead of full pinnedIds overwrites
+   * and track server revision so stale snapshots or truncated lists can never delete pins.
    */
   async function enqueuePinDelta(id: string, action: 'pin' | 'unpin'): Promise<void> {
     if (!canMutateViaServer()) return;
@@ -523,18 +529,19 @@ export function createSkillPickerController(
     pendingPinnedSaves++;
 
     const run = pinSaveChain.then(async () => {
-      const targetPinned = action === 'pin'
-        ? [id, ...confirmedPinnedIds.filter(x => x !== id)]
-        : confirmedPinnedIds.filter(x => x !== id);
       try {
         const res = await bridge.callTool<PreferencesResult>('app_save_preferences', {
-          pinnedIds: targetPinned,
+          pinDelta: { id, action },
         });
         confirmedPinnedIds = [...res.preferences.pinnedIds];
+        if (typeof res.preferences.revision === 'number' && res.preferences.revision > confirmedPrefRevision) {
+          confirmedPrefRevision = res.preferences.revision;
+        }
         if (pendingPinnedSaves === 1) {
           preferences = {
             ...preferences,
             pinnedIds: [...confirmedPinnedIds],
+            revision: confirmedPrefRevision >= 0 ? confirmedPrefRevision : preferences.revision,
           };
           renderFilters();
           renderSkillList();
@@ -567,10 +574,14 @@ export function createSkillPickerController(
           defaultFilter: filter,
         });
         confirmedDefaultFilter = res.preferences.defaultFilter;
+        if (typeof res.preferences.revision === 'number' && res.preferences.revision > confirmedPrefRevision) {
+          confirmedPrefRevision = res.preferences.revision;
+        }
         if (pendingFilterSaves === 1) {
           preferences = {
             ...preferences,
             defaultFilter: confirmedDefaultFilter,
+            revision: confirmedPrefRevision >= 0 ? confirmedPrefRevision : preferences.revision,
           };
         }
       } catch (err) {

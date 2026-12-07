@@ -20,6 +20,7 @@ it('creates the data directory and atomically persists bounded, unique IDs', asy
     pinnedIds: ids.slice(0, MAX_PINNED_IDS),
     recentIds: ids.slice(0, MAX_RECENT_IDS),
     defaultFilter: 'pinned',
+    revision: 1,
   });
   expect(JSON.parse(await readFile(path.join(dataDir, 'preferences.json'), 'utf8'))).toEqual(saved);
   expect(await new PreferencesStore(dataDir).load()).toEqual(saved);
@@ -32,7 +33,7 @@ it.each(['{bad json', 'null', '{"pinnedIds":[]}', '{"pinnedIds":[42],"recentIds"
   await writeFile(path.join(temp(), 'preferences.json'), contents);
   expect(await store.load()).toEqual(defaults);
   await store.save({ defaultFilter: 'global' });
-  expect(await store.load()).toEqual({ ...defaults, defaultFilter: 'global' });
+  expect(await store.load()).toEqual({ ...defaults, defaultFilter: 'global', revision: 1 });
 });
 
 it('serializes concurrent partial updates and moves selected skills to the front of recents', async () => {
@@ -46,6 +47,7 @@ it('serializes concurrent partial updates and moves selected skills to the front
     pinnedIds: ['workspace:a'],
     recentIds: ['global:c', 'workspace:a', 'builtin:b'],
     defaultFilter: 'workspace',
+    revision: 3,
   });
 });
 
@@ -58,8 +60,19 @@ it('allows retry after filesystem and validation errors without changing saved p
   await mkdir(blocked);
   await store.save({ pinnedIds: ['a'] });
   await expect(store.save({ recentIds: [''] })).rejects.toThrow();
-  expect(await store.load()).toEqual({ ...defaults, pinnedIds: ['a'] });
+  expect(await store.load()).toEqual({ ...defaults, pinnedIds: ['a'], revision: 1 });
   expect(await readdir(blocked)).toEqual(['preferences.json']);
+});
+
+it('STATE-02: supports incremental pinDelta updates without overwriting unrelated pins', async () => {
+  const store = new PreferencesStore(path.join(temp(), 'delta-pins'));
+  await store.save({ pinnedIds: ['workspace:keep'] });
+  const added = await store.save({ pinDelta: { id: 'workspace:new', action: 'pin' } });
+  expect(added.pinnedIds).toEqual(['workspace:new', 'workspace:keep']);
+  expect(added.revision).toBe(2);
+  const removed = await store.save({ pinDelta: { id: 'workspace:new', action: 'unpin' } });
+  expect(removed.pinnedIds).toEqual(['workspace:keep']);
+  expect(removed.revision).toBe(3);
 });
 
 it('STATE-01 & TEST-01: preserves independent field updates across two concurrent OS processes built directly from source', async () => {

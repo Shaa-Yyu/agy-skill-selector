@@ -300,8 +300,17 @@ export function createPreviewBridge(): PickerHostBridge {
       }
       if (name === 'app_save_preferences') {
         if (Array.isArray(args.pinnedIds)) prefs.pinnedIds = args.pinnedIds.map(String);
+        if (args.pinDelta && typeof args.pinDelta === 'object') {
+          const delta = args.pinDelta as { id?: string; action?: 'pin' | 'unpin' };
+          if (typeof delta.id === 'string') {
+            prefs.pinnedIds = delta.action === 'pin'
+              ? [delta.id, ...prefs.pinnedIds.filter(x => x !== delta.id)]
+              : prefs.pinnedIds.filter(x => x !== delta.id);
+          }
+        }
         if (Array.isArray(args.recentIds)) prefs.recentIds = args.recentIds.map(String);
         if (typeof args.defaultFilter === 'string') prefs.defaultFilter = args.defaultFilter as FilterKey;
+        prefs.revision = (prefs.revision ?? 0) + 1;
         const res: PreferencesResult = {
           preferences: { ...prefs, pinnedIds: [...prefs.pinnedIds], recentIds: [...prefs.recentIds] },
         };

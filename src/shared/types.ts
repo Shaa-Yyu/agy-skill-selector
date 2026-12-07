@@ -30,6 +30,13 @@ export interface UserPreferences {
   pinnedIds: string[];
   recentIds: string[];
   defaultFilter: FilterKey;
+  /** Monotonic server-side revision incremented on each persisted update. */
+  revision?: number;
+}
+
+export interface PinDelta {
+  id: string;
+  action: 'pin' | 'unpin';
 }
 
 export interface SkillCounts {

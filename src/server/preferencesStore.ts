@@ -10,15 +10,21 @@ export const MAX_RECENT_IDS = 30;
 
 const LOCK_RETRY_MS = 15;
 const LOCK_TIMEOUT_MS = 5_000;
-const STALE_LOCK_FALLBACK_MS = 60_000;
 
 const idList = z.array(z.string().min(1));
+const pinDeltaSchema = z.object({
+  id: z.string().min(1),
+  action: z.enum(['pin', 'unpin']),
+});
 const preferencesSchema = z.object({
   pinnedIds: idList,
   recentIds: idList,
   defaultFilter: z.enum(['all', 'pinned', ...skillSources]),
+  revision: z.number().int().nonnegative().optional(),
 });
-export const preferencesPatchSchema = preferencesSchema.partial();
+export const preferencesPatchSchema = preferencesSchema.omit({ revision: true }).partial().extend({
+  pinDelta: pinDeltaSchema.optional(),
+});
 
 interface LockPayload {
   pid: number;
@@ -27,11 +33,15 @@ interface LockPayload {
 }
 
 function normalizePreferences(preferences: UserPreferences): UserPreferences {
-  return {
+  const normalized: UserPreferences = {
     pinnedIds: [...new Set(preferences.pinnedIds)].slice(0, MAX_PINNED_IDS),
     recentIds: [...new Set(preferences.recentIds)].slice(0, MAX_RECENT_IDS),
     defaultFilter: preferences.defaultFilter,
   };
+  if (typeof preferences.revision === 'number') {
+    normalized.revision = preferences.revision;
+  }
+  return normalized;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -83,26 +93,36 @@ export class PreferencesStore {
     }
   }
 
-  save(patch: Partial<UserPreferences>): Promise<UserPreferences> {
+  save(patch: Partial<UserPreferences> & { pinDelta?: { id: string; action: 'pin' | 'unpin' } }): Promise<UserPreferences> {
     return this.update(current => {
-      const { pinnedIds, recentIds, defaultFilter } = preferencesPatchSchema.parse(patch);
+      const { pinnedIds, recentIds, defaultFilter, pinDelta } = preferencesPatchSchema.parse(patch);
+      let nextPinned = pinnedIds ?? current.pinnedIds;
+      if (pinDelta) {
+        nextPinned = pinDelta.action === 'pin'
+          ? [pinDelta.id, ...nextPinned.filter(id => id !== pinDelta.id)]
+          : nextPinned.filter(id => id !== pinDelta.id);
+      }
       return {
-        pinnedIds: pinnedIds ?? current.pinnedIds,
+        pinnedIds: nextPinned,
         recentIds: recentIds ?? current.recentIds,
         defaultFilter: defaultFilter ?? current.defaultFilter,
+        revision: (current.revision ?? 0) + 1,
       };
     });
   }
 
   recordRecent(ids: string[]): Promise<UserPreferences> {
     if (!ids.length) return this.load();
-    return this.update(current => ({ ...current, recentIds: [...ids, ...current.recentIds] }));
+    return this.update(current => ({
+      ...current,
+      recentIds: [...ids, ...current.recentIds],
+      revision: (current.revision ?? 0) + 1,
+    }));
   }
 
   /**
-   * Safe stale-lock reaper: only evicts when the lock owner PID is confirmed dead (ESRCH)
-   * or the lock file is corrupt/exceeds the hard safety horizon, using atomic rename-to-reap
-   * so concurrent recoverers can never delete a freshly acquired lock created by another process.
+   * STATE-01: Safe dead-owner lock reaper. Never evicts a lock whose owner PID is still alive;
+   * only reaps locks whose PID is confirmed dead (ESRCH) or corrupt, using atomic rename-to-reap.
    */
   private async tryReapDeadLock(): Promise<boolean> {
     let raw: string;
@@ -117,14 +137,11 @@ export class PreferencesStore {
     const payload = parseLockPayload(raw);
     const ageMs = Date.now() - info.mtimeMs;
     const ownerDead = payload ? !isPidAlive(payload.pid) : ageMs > 1_000;
-    const hardExpired = ageMs > STALE_LOCK_FALLBACK_MS;
 
-    if (!ownerDead && !hardExpired) {
+    if (!ownerDead) {
       return false;
     }
 
-    // Re-verify content hasn't changed, then atomically rename to a unique reap path.
-    // Only the single winner of rename() deletes the old lock file.
     const reapPath = `${this.lockFilename}.reap-${randomUUID()}`;
     try {
       const currentRaw = await readFile(this.lockFilename, 'utf8');
