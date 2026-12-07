@@ -41,7 +41,7 @@
 ### 1. 构建与一键安装到本地 Antigravity
 
 ```bash
-git clone https://github.com/<your-username>/agy-skill-selector.git
+git clone https://github.com/Shaa-Yyu/agy-skill-selector.git
 cd agy-skill-selector
 
 npm install
