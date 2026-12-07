@@ -1,0 +1,12 @@
+{
+  "name": "skill-selector",
+  "displayName": "Skill Selector · 快捷技能选择器",
+  "version": "1.0.0",
+  "description": "Compact Antigravity aux-pane Skill dropdown selector with 4-source discovery, search, pinned favorites, and one-click Context Pill attachment.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Skill Selector 面板，让我从下拉列表中选择要激活的 Skill",
+    "列出当前工作区、插件和内置的所有可用 Skills",
+    "用 Skill Picker 选择技能并挂载到下一条消息"
+  ]
+}
