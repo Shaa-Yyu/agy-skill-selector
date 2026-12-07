@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Skill Picker</title>
+</head>
+<body>
+  <div class="sp-shell">
+    <header class="sp-header">
+      <div class="sp-title-group">
+        <span class="sp-logo" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </span>
+        <h1 class="sp-title">Skill Picker</h1>
+        <span id="sp-count-badge" class="sp-count-badge" data-active="false">0 个可用</span>
+      </div>
+      <button id="sp-refresh-btn" type="button" class="sp-icon-btn" title="重新扫描本地 Skills">↻ 刷新</button>
+    </header>
+
+    <main class="sp-main">
+      <div id="sp-banner" class="sp-banner" hidden></div>
+
+      <button
+        id="sp-trigger-btn"
+        type="button"
+        class="sp-trigger"
+        aria-haspopup="listbox"
+        aria-expanded="true"
+        aria-controls="sp-popover"
+      >
+        <span class="sp-trigger-left">
+          <svg class="sp-trigger-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span id="sp-trigger-label" class="sp-trigger-label" data-placeholder="true">选择要挂载的 Skill（支持多选）...</span>
+        </span>
+        <svg class="sp-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+      </button>
+
+      <div id="sp-selected-pills" class="sp-selected-pills" aria-label="已选择的 Skills"></div>
+
+      <section id="sp-popover" class="sp-popover" aria-label="Skill 列表">
+        <div class="sp-search-wrap">
+          <svg class="sp-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input
+            id="sp-search-input"
+            type="text"
+            class="sp-search-input"
+            placeholder="搜索 skill 名称、插件或描述..."
+            autocomplete="off"
+          />
+          <button id="sp-search-clear" type="button" class="sp-search-clear" aria-label="清空搜索" hidden>×</button>
+        </div>
+
+        <div id="sp-filters-bar" class="sp-filters" role="group" aria-label="来源筛选"></div>
+
+        <div id="sp-skill-list" class="sp-list" role="listbox" aria-multiselectable="true"></div>
+      </section>
+
+      <section id="sp-detail-drawer" class="sp-detail" aria-label="Skill 详情预览" hidden>
+        <div class="sp-detail-head">
+          <span id="sp-detail-title" class="sp-detail-title"></span>
+          <button id="sp-detail-close" type="button" class="sp-icon-btn">关闭</button>
+        </div>
+        <div id="sp-detail-path" class="sp-detail-path"></div>
+        <pre id="sp-detail-excerpt" class="sp-detail-excerpt"></pre>
+      </section>
+
+      <section id="sp-preview-inspector" class="sp-preview-inspector" hidden>
+        <strong>本地预览模式（未运行在 Antigravity iframe 内）</strong>
+        <div>updateModelContext 挂载内容：</div>
+        <pre id="sp-preview-context" class="sp-preview-pre">（当前未挂载上下文）</pre>
+        <div>sendMessage 触发内容：</div>
+        <pre id="sp-preview-message" class="sp-preview-pre">（尚未点击一键触发）</pre>
+      </section>
+    </main>
+
+    <footer class="sp-footer">
+      <div class="sp-status">
+        <span id="sp-status-dot" class="sp-dot" data-state="idle"></span>
+        <span id="sp-status-text">正在初始化...</span>
+      </div>
+      <div class="sp-footer-actions">
+        <button id="sp-clear-btn" type="button" class="sp-btn sp-btn-secondary" disabled>清空</button>
+        <button id="sp-send-btn" type="button" class="sp-btn sp-btn-primary" disabled>一键触发</button>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>

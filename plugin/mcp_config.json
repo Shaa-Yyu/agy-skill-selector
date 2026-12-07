@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "skill-selector": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/server/index.js",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
